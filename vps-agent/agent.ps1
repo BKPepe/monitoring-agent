@@ -9,7 +9,7 @@ param(
     [switch]$SelfCheck
 )
 
-$AGENT_VERSION = "0.1.1"
+$AGENT_VERSION = "0.1.2"
 
 # -SelfCheck is the self-update's behaviour gate: before a downloaded copy may
 # replace this file, the updater runs it with -SelfCheck, and it has to collect,
@@ -59,8 +59,6 @@ $REMOTE_ACTIONS_ENABLED = "0" # Opt-in: povolení HMAC-podepsaných vzdálených
 $ALLOWED_ACTIONS = "restart_service,reboot_server" # Whitelist povolených akcí (čárkou oddělené)
 # ===========================
 
-if ($Update) { $AUTO_UPDATE = "1" }
-
 # Načtení z Environment proměnných
 if ($env:STATUS_API_URL) { $API_URL = $env:STATUS_API_URL }
 if ($env:STATUS_AGENT_KEY) { $AGENT_KEY = $env:STATUS_AGENT_KEY }
@@ -88,6 +86,10 @@ if (Test-Path $CfgPath) {
         }
     }
 }
+
+# -Update forces a check whatever the configuration says. Applied before the
+# environment and agent.cfg were read, AUTO_UPDATE=0 there silently undid it.
+if ($Update) { $AUTO_UPDATE = "1" }
 
 $LogFile = Join-Path $ScriptPath "agent.log"
 $NetStateFile = Join-Path $ScriptPath "agent_net.state"
@@ -123,6 +125,25 @@ $REJECTED_SHA_KEEP = 8
 # The downloaded copy's -SelfCheck runs the whole collection; Windows
 # PowerShell 5.1 start plus the CIM queries take several seconds on a small VM.
 $SELFCHECK_TIMEOUT_SEC = 60
+
+# The listening TCP ports in `netstat -an`: a TCP line whose foreign address is
+# 0.0.0.0:0 or [::]:0. The state column is localized ("LISTENING",
+# "NASLOUCHÁNÍ", ...), so it is not read. $null when no line is a TCP line at
+# all - an output this cannot read is no measurement.
+function Get-NetstatListenPorts([string[]]$Lines) {
+    $seen = $false
+    $found = @{}
+    foreach ($l in $Lines) {
+        if ($l -match '^\s*TCP\s+(\S+):(\d+)\s+(\S+)') {
+            $seen = $true
+            if ($Matches[3] -eq '0.0.0.0:0' -or $Matches[3] -eq '[::]:0') { $found[[int]$Matches[2]] = $true }
+        }
+    }
+    if (-not $seen) { return $null }
+    # The comma keeps an empty list a list: returned bare, PowerShell would
+    # unroll it into nothing, which reads as $null.
+    return ,@($found.Keys | Sort-Object)
+}
 
 function Write-AgentLog {
     param([string]$Message)
@@ -680,9 +701,10 @@ try {
     $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
     $manufacturer = ($cs.Manufacturer | Out-String).Trim().ToLower()
     $model = ($cs.Model | Out-String).Trim().ToLower()
+    # Only a vendor no other host carries: a Xen HVM guest is not AWS by
+    # itself, and the guess was shown as a fact.
     if ($manufacturer -match "amazon") { $cloud_provider = "AWS" }
     elseif ($manufacturer -match "google") { $cloud_provider = "Google Cloud" }
-    elseif ($model -match "hvm domu|xen") { $cloud_provider = "AWS" }
     if ($model -match "virtual machine" -and $manufacturer -match "microsoft") { $virtualization = "Hyper-V" }
     elseif ($manufacturer -match "vmware") { $virtualization = "VMware" }
     elseif ($model -match "kvm" -or $manufacturer -match "qemu") { $virtualization = "KVM" }
@@ -704,7 +726,10 @@ try {
         try {
             $json = Get-Content $stateFile -Raw | ConvertFrom-Json
             $prevTicks = $json.ticks
-            foreach ($p in $json.procs) { $prevProcMap[$p.id] = $p.cpuMs }
+            # [int] keys: ConvertFrom-Json gives pwsh 7 an Int64 id, Get-Process
+            # an Int32 one, and a hashtable tells them apart - the top list
+            # came out empty there on every run.
+            foreach ($p in $json.procs) { $prevProcMap[[int]$p.id] = $p.cpuMs }
         } catch {}
     }
 
@@ -722,8 +747,8 @@ try {
         $elapsedSec = ($nowTicks - $prevTicks) / 10000000.0
         if ($elapsedSec -gt 0.1) {
             $cpuRanked = foreach ($p in $procSample2) {
-                if ($p.TotalProcessorTime -and $prevProcMap.ContainsKey($p.Id)) {
-                    $deltaMs = $p.TotalProcessorTime.TotalMilliseconds - $prevProcMap[$p.Id]
+                if ($p.TotalProcessorTime -and $prevProcMap.ContainsKey([int]$p.Id)) {
+                    $deltaMs = $p.TotalProcessorTime.TotalMilliseconds - $prevProcMap[[int]$p.Id]
                     if ($deltaMs -gt 0 -and $cpuCores -gt 0) {
                         [PSCustomObject]@{ name = $p.ProcessName; cpu = [math]::Round(($deltaMs / 1000.0 / $elapsedSec / $cpuCores) * 100, 1) }
                     }
@@ -754,15 +779,15 @@ try {
 } catch {}
 
 # --- Naslouchající TCP porty ---
-$ports = @()
+# null until one of the two ways answered: an empty list is "nothing listens",
+# and the server takes the services that watch a port for DOWN on it.
+$ports = $null
 try {
-    $ports = Get-NetTCPConnection -State Listen -ErrorAction Stop |
-        Select-Object -ExpandProperty LocalPort -Unique | Sort-Object
+    $ports = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
+        Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
 } catch {
     try {
-        $ports = netstat -an | Select-String "LISTENING" | ForEach-Object {
-            if ($_ -match ':(\d+)\s') { [int]$Matches[1] }
-        } | Sort-Object -Unique
+        $ports = Get-NetstatListenPorts @(netstat -an)
     } catch {}
 }
 
@@ -935,7 +960,8 @@ $payload = @{
     temperature = $null
     uptime = $uptime
     smart = $smart
-    ports = @($ports)
+    # null stays null (nothing could tell); @($null) would send [null].
+    ports = $(if ($null -eq $ports) { $null } else { @($ports) })
     processes = @($processes)
     ts3_process = $ts3Process
     zombie_count = $null
@@ -1118,4 +1144,4 @@ if ($AUTO_UPDATE -eq "1" -and $response -and $response.update_available -eq $tru
 Write-AgentLog "Hotovo."
 # The updater requires this to be the file's last line (Test-AgentSentinel).
 # It carries the same version as $AGENT_VERSION; bump both together.
-# bk-agent-end 0.1.1
+# bk-agent-end 0.1.2

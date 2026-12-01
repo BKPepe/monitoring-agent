@@ -83,7 +83,20 @@ def load_kept(name):
 w18_kept, w18b_kept = load_kept("w18_last_payload.json"), load_kept("w18b_last_payload.json")
 act_calls = by_run("action_calls.log")
 act_results = by_run("action_results.log")
-signed = by_run("openssl_calls.log")
+# The agent's sha256sum calls per remote-action run: an HMAC it computed is
+# two of them (inner and outer pass), an answer refused before any
+# signature none.
+signed = by_run("sha256sum_calls.log")
+# The agent's HMAC, cut out of it by name and run on busybox in the
+# container (hmac_vectors.out), against Python's hmac: the harness signs
+# with that function, so these vectors are what make it an oracle. Keys
+# with a "6" or a "\" (a NUL byte in a pad), of 1, 64, 65 and 112 bytes,
+# two that differ only in the last byte, a quote, UTF-8.
+import hmac as _hmac
+import hashlib as _hashlib
+_vec = [l.rstrip("\n").split("\t", 1) for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "openwrt-stubs", "hmac_vectors.txt"), encoding="utf-8")]
+hmac_expected = [_hmac.new(k.encode(), m.encode(), _hashlib.sha256).hexdigest() for k, m in _vec]
+hmac_got = (text("hmac_vectors.out") or "").split()
 resp1 = json.loads(open(f"{out}/w19_1.resp").read().split("\n", 1)[1])["pending_action"]
 
 def refused(tag, reason):
@@ -121,12 +134,81 @@ wk1, wk2, wk3, wk4, wk5 = (payload(f"wwalk{n}") for n in range(1, 6))
 wack = [payload(f"wack{n}") for n in range(1, 7)]
 wactive = payload("wactive")
 wspeedfb, wspeed60, wspeedold = (payload(n) for n in ("wspeedfb", "wspeed60", "wspeedold"))
-wpath = [payload(f"wpath{n}") for n in range(1, 13)]
+wpath = [payload(f"wpath{n}") for n in range(1, 14)]
 wupl = {n: payload(f"wupl{n}") for n in (1, 3, 4, 6, 7)}
 # The gap runs of INDEX 5.1 step 7: what "the firewall is up" is read from
 # (G20), the DNS probe's exit status (G41), and the run's own clock together
 # with the runs that never produced a report (G42).
-wfw1, wfw2, wfw3 = (payload(f"wfw{n}") for n in (1, 2, 3))
+wfw1, wfw2, wfw3, wfw4 = (payload(f"wfw{n}") for n in (1, 2, 3, 4))
+wclk2 = payload("wclk2")
+wts1, wdnsu = payload("wts1"), payload("wdnsu")
+wdnsm = payload("wdnsm")
+wrss1, wrss2 = payload("wrss1"), payload("wrss2")
+# C1: the bounded calls (run-in-container.sh wbnd1..wbnd7).
+wbnd = {t: payload(t) for t in ("wbnd1", "wbnd2", "wbnd3", "wbnd4", "wbnd5", "wbnd6", "wbnd7",
+                                 "wbnd8", "wbnd9", "wbnd10")}
+nft_runs = by_run("nft_calls.log")
+def bnd_cs(t):
+    v = text(f"{t}_cs.txt") or ""
+    return int(v) if v.isdigit() else 10 ** 9
+bnd_log = by_run("logger.log")
+# wbndl: bk_bounded lifted from the agent, "NAME FIELD..." per line.
+def bndl(name):
+    return {l.split()[0]: l.split()[1:] for l in (text(name) or "").splitlines() if l.strip()}
+wbndl, wbndl_rw = bndl("wbndl.txt"), bndl("wbndl_rw.txt")
+def bndl_cs(d, key, i):
+    v = (d.get(key) or [])[i:i + 1]
+    return int(v[0]) if v and v[0].isdigit() else 10 ** 9
+wsta1 = payload("wsta1")
+# E3: the refused-report runs and the heartbeats the seam wrote.
+wrej = {t: payload(t) for t in ("wrej1", "wrej1b", "wrej2", "wrej3", "wrej4", "wrej5")}
+def hbeat(t):
+    try:
+        return json.load(open(f"{out}/{t}_hb.json"))
+    except (FileNotFoundError, ValueError):
+        return None
+def wrej6_invalid():
+    try:
+        json.load(open(f"{out}/wrej6.json"))
+        return False
+    except ValueError:
+        return True
+HB_KEYS = {"agent_key", "agent_type", "version", "uptime", "payload_rejected", "rejected_http", "payload_len", "suspect_keys"}
+ping_runs = by_run("ping_calls.log")
+# R338: the real runs' client calls, and the bodies they were handed.
+post_runs = by_run("post_argv.log")
+def post_bodies(c):
+    bodies, i = [], 0
+    while os.path.exists(f"{out}/wpost-{c}_body_{i}.json"):
+        try:
+            bodies.append(json.load(open(f"{out}/wpost-{c}_body_{i}.json")))
+        except ValueError:
+            bodies.append({})
+        i += 1
+    return bodies
+def post_kinds(c):
+    return ["action_result" if "action_result" in b else "service_check_results" if "service_check_results" in b else "report"
+            for b in post_bodies(c)]
+def post_report(c):
+    return next((b for b in post_bodies(c) if "action_result" not in b and "service_check_results" not in b), {})
+w401 = [(text(f"w401b{i}_target.txt"), (text(f"w401b{i}_state.txt") or "").split("\n")[0]) for i in range(1, 5)]
+wpath1b, wpath1c = payload("wpath1b"), payload("wpath1c")
+wstk = [payload(f"wstk{n}") for n in range(1, 4)]
+wmw = {m: payload(f"wmw-{m}") for m in ("balance", "failover", "down")}
+wsvc1 = payload("wsvc1")
+wqmi, wmm = payload("wqmi"), payload("wmm")
+uqmi_calls = log_lines("uqmi_calls.log")
+wsvc = {s["name"]: s for s in wsvc1["discovered_services"]}
+wsvc2 = {s["name"]: s for s in payload("wsvc2")["discovered_services"]}
+with open(f"{out}/wrss1.rss") as _f:
+    wrss_mb = int(_f.read().strip()) / 1024
+
+
+def rss_rows(rows):
+    """The rows with ram_mb checked against the harness's own VmRSS read
+    (the agent prints one decimal) and then set to "rss", so the rest is an
+    exact comparison."""
+    return [dict(r, ram_mb="rss") if isinstance(r.get("ram_mb"), float) and abs(r["ram_mb"] - wrss_mb) <= 0.051 else r for r in rows]
 wdns1, wdns3 = payload("wdns1"), payload("wdns3")
 wrun2, wrun3, wrun4 = (payload(f"wrun{n}") for n in (2, 3, 4))
 wrun5, wrun6, wrun7 = (payload(f"wrun{n}") for n in (5, 6, 7))
@@ -158,12 +240,22 @@ payload_text = "".join(
 uci_asked = collections.Counter(log_lines("uci_calls.log", core_only=True))
 # The switch is read on EVERY run, so the six payload runs (r1, r2, r2b, r3,
 # r4, r5) must show six dumps - one each. Two a run would be the hourly
-# WAN-path block asking ubus for the same 27 kB again. Only five fdb reads:
-# r3 is the access point whose ubus has no netifd at all, and a run that
-# never saw a switch has no bridge to ask about either.
+# WAN-path block asking ubus for the same 27 kB again. The forwarding
+# database is kept for 300 s on the same switch (C3): r1 asks, the runs after
+# it take the cache, and r3 - the access point whose ubus has no netifd at
+# all - never saw a switch to ask about.
+FDB_CORE_READS = 1
 dev_dumps = sum(1 for c in log_lines("ubus_calls.log", core_only=True)
                 if c == "call network.device status")
 fdb_reads = len(log_lines("bridge_calls.log", core_only=True))
+# C3: the wfdb runs, and whether each one asked `bridge`.
+wfdb = {t: payload(t) for t in ("wfdb0", "wfdb1", "wfdb2", "wfdb3", "wfdb4", "wfdb5", "wfdb6")}
+fdb_runs = by_run("bridge_calls.log")
+def fdb_asked(t):
+    return len([l for l in fdb_runs.get(t, []) if l.startswith("fdb show br")])
+def lan_counts(p):
+    lp = p.get("lan_ports") or {}
+    return ([(x.get("name"), x.get("clients")) for x in lp.get("ports") or []], lp.get("clients_total"))
 
 # No address that belongs to somebody may live in this suite: neither in a
 # fixture nor in a payload the fixtures produce. Allowed are the documentation
@@ -338,6 +430,9 @@ checks = {
     "lte: interface found by name, address and uptime read": d["lte_up"] is True and d["lte_ipv4"] == "192.168.8.100" and d["lte_uptime"] == 700,
     "hilink: registration and SIM verdict": d["lte_connected"] is True and d["lte_sim_state"] == "ready" and d["lte_conn_code"] == 901 and d["lte_service_code"] == 2 and d["lte_sim_status_code"] == 1 and d["lte_sim_pin_left"] == 3,
     "hilink: signal, band, PLMN, operator": d["lte_rsrp"] == -85 and d["lte_band"] == "B20" and d["lte_plmn"] == "23001" and d["lte_carrier"] == "T-Mobile CZ",
+    # The number and its unit are read now, not the digits of the whole text:
+    # the stub's plain values come through unchanged.
+    "hilink: RSSI, PCI and cell id as the modem printed them": (d["lte_rssi"], d["lte_pci"], d["lte_cell_id"]) == (-61, 123, 1234567),
     # r1, r2, r2b, r4, r5; r3 has no interface at all and so no modem to ask
     "hilink: registration asked every run": hilink_calls("/api/monitoring/status") == 5,
     "hilink: SIM state and operator asked once, then served from the cache": hilink_calls("/api/pin/status") == 1 and hilink_calls("/api/net/current-plmn") == 1,
@@ -345,7 +440,7 @@ checks = {
     "link roles: the WAN device is reported, the LTE rate is measured on the second run": d["wan_l3_device"] == "eth0" and d1["net_lte"] is None and isinstance(d["net_lte"], (int, float)),
     "no interfaces at all: no WAN device, no LTE rate": d3["wan_l3_device"] is None and d3["net_lte"] is None,
     "the log is trimmed on a router that has no stat applet": 0 < log_size <= 40000,
-    "version reported": d.get("version") == "0.1.13",
+    "version reported": d.get("version") == "0.1.15",
     # --- storage and SMART (CORE 2.3, 2.7; CORE e2e #22-#39, #44, #45) ---
     # CORE e2e #22
     "omnia: storage_disks has sda and no loop*, mtdblock*, zram* - and no mmcblk0; emmc is null":
@@ -445,6 +540,15 @@ checks = {
         and [p["name"] for p in sd4["mmcblk0"]["partitions"]] == ["mmcblk0p1", "mmcblk0p2"]
         and "/dev/mmcblk0" not in smartctl_devs(smartctl_calls),
     # CORE e2e #38
+    # R80: atoi() in busybox sort put the writers past 2 GiB last.
+    "top I/O: ranked as numbers, 3 GB before 2.5 GB before 1 kB, init with nothing written left out":
+        [(x["name"], x["write_bytes"]) for x in d["top_io_processes"]]
+        == [("bigwriter", 3000000000), ("second", 2500000000), ("small", 1000)],
+    # R189: the mount point was its first word, and a quote in it would have
+    # broken the JSON had the rest come along.
+    "filesystems: a mount point with a space, a # and quotes arrives whole, escaped":
+        [f["mount"] for f in d["filesystems"]] == ["/", "/srv", '/mnt/usb #1 "disk"']
+        and d["filesystems"][2]["device"] == "/dev/sdb1" and d["filesystems"][2]["fstype"] == "ext4",
     "agent_tools: flags typed; smart_probe_running_s null when idle":
         d["agent_tools"] == {"smartctl": True, "smart_drivedb": False, "hostapd_cli": True, "iw": True, "pkg_manager": None,
                              "smart_probe_age_s": d["agent_tools"]["smart_probe_age_s"], "smart_probe_running_s": None,
@@ -479,7 +583,7 @@ checks = {
         '[ "$DRY_RUN" = "1" ] && [ -n "$STATUS_TEST_UPDATE" ] && BK_TEST_UPDATE="$STATUS_TEST_UPDATE"'],
     "wifi: every iwinfo call carries exactly one command": len(iwinfo_calls) > 0 and all(len(c.split()) <= 2 for c in iwinfo_calls),
     "wifi: iwinfo was never asked to scan": log_lines("iwinfo_scan.log") == [],
-    "harness: the stubs refuse and answer like the real tools (openwrt-stubs/selftest.sh, 92 checks)": len(selftest) == 92 and all(l.startswith("ok ") for l in selftest),
+    "harness: the stubs refuse and answer like the real tools (openwrt-stubs/selftest.sh, 93 checks)": len(selftest) == 93 and all(l.startswith("ok ") for l in selftest),
     "harness: all six payload runs produced a payload of this version": all(x.get("version") == d["version"] for x in (d1, d2b, d3, d4, d5)),
     "wan: PPPoE over a VLAN (the owner's line) - the l3 device is the ppp netdev": (wpppoe["wan_proto"], wpppoe["wan_l3_device"], wpppoe["wan_up"]) == ("pppoe", "pppoe-wan", True),
     # --- W-A2 the WAN device walk (WAN 3.1.1; WAN e2e #5) ---
@@ -534,7 +638,8 @@ checks = {
     "speed: 1850.23 Mbit/s arrives as 1850.23 - the result is Mbit/s, there is no bytes-per-second heuristic":
         d1["speedtests"][0]["download_mbps"] == 1850.23 and d1["speedtests"][0]["upload_mbps"] == 902.4,
     "speed: the client block never leaves the router - no client, no address, no share, no backend url in any payload":
-        not re.search(r'"client"|198\.51\.100|"share"|speed\.example', payload_text),
+        # The KEY "client": a radio in client mode says "mode":"client".
+        not re.search(r'"client"\s*:|198\.51\.100|"share"\s*:|speed\.example', payload_text),
     "speed: a result carries its server name, its bytes and who started it; a missing upload is null, not 0":
         [(i["server"], i["bytes_received"], i["bytes_sent"], i["started_by"], i["iface"], i["link_mbit"], i["diagnostics"])
          for i in d1["speedtests"]] ==
@@ -640,6 +745,8 @@ checks = {
         [path_of(wpath[10], k) for k in SFP_KEYS] == [None] * 6 + [False],
     "sfp: two cages - nothing says which module is the WAN's, so every module value and the PHY flag are null (wpath12)":
         [path_of(wpath[11], k) for k in SFP_KEYS] == [None] * 7,
+    "sfp: a zero-padded reading is null on its own - 049000, -075000 and 0350 are no JSON numbers; 70000, 50 and a plain 0 are still sent (wpath13)":
+        [path_of(wpath[12], k) for k in SFP_KEYS] == [None, 70000, None, None, 50, 0, True],
     "sfp: the module is read without ethtool too - it is sysfs, not the MIB (wpath4)":
         [path_of(wpath[3], k) for k in SFP_KEYS] == [49000, 70000, 75000, None, None, None, True],
     "sfp: nothing that names a module leaves the router - no serial, vendor, part or EEPROM key in the path object":
@@ -735,8 +842,19 @@ checks = {
         len(json.dumps(d1.get("lan_ports"), separators=(",", ":"))) <= 800,
     "lan: the switch is read every run, not once an hour - r2b reports it although the WAN path came from the cache":
         d2b.get("lan_ports") == d1.get("lan_ports") and d2b["wan_path"] == d1["wan_path"],
-    "lan: one ubus device dump per payload run and never two, and no fdb read at all when there is no dump":
-        (dev_dumps, fdb_reads) == (6, 5),
+    "lan: one ubus device dump per payload run and never two; the forwarding database once, the later runs inside its 300 s (C3)":
+        (dev_dumps, fdb_reads) == (6, FDB_CORE_READS),
+    "lan: the counts come from the cache inside 300 s and on the same switch, and are the same counts (C3)":
+        [fdb_asked(t) for t in ("wfdb0", "wfdb1")] == [1, 0]
+        and lan_counts(wfdb["wfdb1"]) == lan_counts(wfdb["wfdb0"]) and lan_counts(wfdb["wfdb0"])[1] == 6,
+    "lan: a carrier that changed, a cache 301 s old, another key or a damaged line asks the bridge again (C3)":
+        [fdb_asked(t) for t in ("wfdb2", "wfdb3", "wfdb4", "wfdb5")] == [1, 1, 1, 1]
+        and wfdb["wfdb2"].get("lan_ports") == wpath[6].get("lan_ports")
+        and all(lan_counts(wfdb[t]) == lan_counts(wfdb["wfdb0"]) for t in ("wfdb3", "wfdb4", "wfdb5")),
+    "lan: a dump that fails leaves every count and the total null, not 0, and writes no cache (C3)":
+        fdb_asked("wfdb6") == 1 and lan_counts(wfdb["wfdb6"])[1] is None
+        and lan_counts(wfdb["wfdb6"])[0] and all(c is None for _, c in lan_counts(wfdb["wfdb6"])[0])
+        and text("wfdb6_fdb.cache") == "none",
     # 0.1.12 sent 329 B here (d1) and was held to 600. The MIB split and the
     # module facts of 0.1.13 are 13 keys more, sent every minute from the
     # hourly cache: 626 B in d1 and 698-714 B in the wpath runs, where they
@@ -760,6 +878,157 @@ checks = {
         wfw2["firewall_enabled"] is False,
     "gap: no nft and no iptables is unknown, not off - and still not what init.d claims":
         wfw3["firewall_enabled"] is None,
+    "rates: a clock NTP stepped back a day between two runs still gives the WAN, IP and disk rates over the 60 s the router ran (R244)":
+        all(isinstance(wclk2[k], (int, float)) for k in ("net", "net_ipv4_kbps")) and write_kbps(wclk2, "sda") is not None,
+    "tailscale: running with two peers - the space after the colon and the TailscaleIPs of the top and of Self (R41)":
+        (wts1["tailscale_up"], wts1["tailscale_peers"]) == (True, 2) and (d["tailscale_up"], d["tailscale_peers"]) == (None, None),
+    "dns: a Turris running Unbound is Unbound, though /etc/config/resolver is there (R75)":
+        wdnsu["dns_engine"] == "Unbound",
+    "dns: dnsmasq's counters come from ubus - hits answered locally or stale, misses forwarded (R130)":
+        wdnsm["dns_engine"] == "Dnsmasq"
+        and (wdnsm["dns_queries"], wdnsm["dns_cache_hits"], wdnsm["dns_cache_misses"]) == (428, 305, 120),
+    "dns: with another resolver dnsmasq's counters are not sent - it only hands out DHCP there (R130)":
+        (wdnsu["dns_queries"], wdnsu["dns_cache_hits"], wdnsu["dns_cache_misses"]) == (None, None, None),
+    "top: busybox prints VSZ, the memory is the VmRSS of /proc/PID/status - and unknown for a process gone since (R258)":
+        rss_rows(wrss1["top_ram_processes"]) == [{"name": "AdGuardHome", "ram_mb": "rss", "cpu": 50.0}]
+        and rss_rows(wrss1["top_cpu_processes"]) == [{"name": "AdGuardHome", "cpu": 50.0, "ram_mb": "rss"}, {"name": "gone", "cpu": 40.0, "ram_mb": None}],
+    "sqm: the drop counter is read on every run, the queue's configuration comes from the hourly cache (R42)":
+        (wpath1b["sqm_enabled"], wpath1b["sqm_download_kbps"], wpath1b["sqm_dropped"]) == (True, 50000, 99)
+        and wpath1b["wan_path"] == wpath[0]["wan_path"],
+    "sqm: a counter that cannot be read now is unknown, not the cached value (R42)":
+        (wpath1c["sqm_enabled"], wpath1c["sqm_dropped"]) == (True, None),
+    "speed: a result the server never confirms holds speedtest_active for one run, not for good (R198)":
+        [p["speedtest_active"] for p in wstk] == [True, False, True]
+        and [x["timestamp"] for x in wstk[2]["speedtests"]] == ["2026-09-21T00:05:00+02:00"],
+    "mwan3: the gateway is the single member of the catch-all rule's policy - the https rule is not it (R73)":
+        d["mwan3_active_gw"] == "wan" and wmw["failover"]["mwan3_active_gw"] == "wwan",
+    "mwan3: a policy balancing over two members, or unreachable, has no single gateway (R73)":
+        wmw["balance"]["mwan3_active_gw"] is None and wmw["down"]["mwan3_active_gw"] is None,
+    "mwan3: every interface keeps the state mwan3 names (R73)":
+        [(p["interface"], p["status"]) for p in wmw["failover"]["mwan3_policies"]]
+        == [("wan", "online"), ("wwan", "online"), ("lte", "connecting"), ("wifi", "disabled")]
+        and [(p["interface"], p["status"]) for p in wmw["down"]["mwan3_policies"]] == [("wan", "offline"), ("wwan", "offline")],
+    "discovery: Docker, WireGuard, Sentinel and OpenVPN are found by the signals they really give (R106)":
+        [(n, wsvc.get(n, {}).get("confidence"), wsvc.get(n, {}).get("evidence")) for n in
+         ("Docker Engine", "WireGuard VPN", "Turris Sentinel / Pakon", "OpenVPN")]
+        == [("Docker Engine", 74, ["process", "config", "active_verify"]),
+            ("WireGuard VPN", 99, ["process", "port", "config", "active_verify"]),
+            ("Turris Sentinel / Pakon", 74, ["process", "config", "active_verify"]),
+            ("OpenVPN", 99, ["process", "port", "config", "active_verify"])],
+    "discovery: a WireGuard client claims no port - its listen port is random - and still counts its interface, handler and handshake (R106)":
+        (wsvc2.get("WireGuard VPN", {}).get("port"), wsvc2.get("WireGuard VPN", {}).get("confidence"),
+         wsvc2.get("WireGuard VPN", {}).get("evidence")) == (0, 74, ["process", "config", "active_verify"]),
+    "discovery: no process is claimed for WireGuard and no port for Docker, so an imported check asks what really exists (R106)":
+        (wsvc.get("WireGuard VPN", {}).get("process"), wsvc.get("WireGuard VPN", {}).get("port")) == ("", 51820)
+        and (wsvc.get("Docker Engine", {}).get("process"), wsvc.get("Docker Engine", {}).get("port")) == ("dockerd", 0),
+    "lte: uqmi is asked on the qmi interface's device and its answer is read - signal, snr and operator (R107)":
+        (wqmi["lte_rsrp"], wqmi["lte_rsrq"], wqmi["lte_sinr"], wqmi["lte_carrier"]) == (-88, -9, 8.2, "Example Mobile")
+        and len(uqmi_calls) == 2 and all("-d /dev/cdc-wdm0" in c for c in uqmi_calls),
+    "lte: mmcli's signal-to-noise ratio is its s/n line (R107)":
+        (wmm["lte_rsrp"], wmm["lte_sinr"]) == (-88, 8),
+    "update: a 401 is the key, not the version - four of them count no refusal and the new version stays (R187)":
+        text("w401a_target.txt") == "new"
+        and [t for t, _ in w401] == ["new"] * 4
+        and [s.split(" ")[3:] for _, s in w401] == [["0"]] * 4
+        and [int(s.split(" ")[2]) for _, s in w401] == sorted(int(s.split(" ")[2]) for _, s in w401),
+    "update: a 401 is still a run without a report - at the 30-run limit the version goes back, as with no answer (R187)":
+        text("w401c1_target.txt") == "new" and text("w401c2_target.txt") == "old",
+    "register: a second --register replaces API_URL and AGENT_KEY, keeps every other line, and the file stays 0600 (R188)":
+        text("wreg2_rc.txt") == "0"
+        and (text("wreg2_cfg.txt") or "").splitlines() == [
+            "LOG_LINES_ENABLED=0", "LTE_API=off", "ALLOWED_ACTIONS=restart_wan",
+            'API_URL="http://new.example/agent_api.php"', 'AGENT_KEY="NEWKEY456"']
+        and text("wreg2_mode.txt") == "-rw-------"
+        and "agent_openwrt.cfg.new" not in (text("wreg2_dir.txt") or ""),
+    "post: a real run with each client hands the report, the service checks and an action's result over as a 0600 file - the key is in no argv, and the file is gone afterwards (R338)":
+        all(
+            text(f"wpost-{c}_rc.txt") == "0"
+            and post_runs.get(f"wpost-{c}") is not None
+            and not any("POSTKEY789" in l for l in post_runs[f"wpost-{c}"])
+            and sorted(post_kinds(c)) == ["action_result", "report", "service_check_results"]
+            and all(text(f"wpost-{c}_mode_{i}.txt") == "-rw-------" for i in range(3))
+            and "post.body" not in (text(f"wpost-{c}_priv.txt") or "")
+            for c in ("curl", "uf", "wget")),
+    "post: the report's body is the payload with the key, the client read it from the file (curl --data-binary @, --post-file) (R338)":
+        all(post_report(c).get("agent_key") == "POSTKEY789" and post_report(c).get("version") == d["version"]
+            for c in ("curl", "uf", "wget"))
+        and any("--data-binary @" in l for l in post_runs.get("wpost-curl", []))
+        and all(any("--post-file" in l for l in post_runs.get(f"wpost-{c}", [])) for c in ("uf", "wget")),
+    "wan: the latency ping leaves through the WAN device, as the wan_internet echo does - never by the route, which may be the LTE backup (R44)":
+        wpath[0]["wan_latency_ms"] == 2.3
+        and [c for c in ping_runs.get("wpath1", []) if "-c 2" in c] == ["-I eth2 -c 2 -W 1 -w 3 203.0.113.1"],
+    "wan: no WAN device, no WAN latency (R44)":
+        wpath[5]["wan_latency_ms"] is None,
+    "wifi: a client-mode uplink's AP is no client of this router - the sum is the access points' stations only (R74)":
+        wsta1["wifi_clients_count"] == d["wifi_clients_count"] == 14
+        and [(r["mode"], r["clients"]) for r in wsta1["wifi_radios"] if r["radio"] == "wlan8"] == [("client", 1)],
+    "post: a body that cannot be written goes the old way with a warning - the report still arrives (R338)":
+        text("wpost-full_rc.txt") == "0"
+        # The body spans lines in the shim's log: the payload is pretty-printed.
+        and "curl " in "\n".join(post_runs.get("wpost-full", [])) and " -d {" in "\n".join(post_runs.get("wpost-full", []))
+        and "POSTKEY789" in "\n".join(post_runs.get("wpost-full", []))
+        and "Telo POSTu nejde zapsat" in (text("wpost-full_log.txt") or ""),
+    "bounded: a run where every tool answers names nothing - collect_errors is [] (C1)":
+        d1["collect_errors"] == [] and d["collect_errors"] == [],
+    "bounded: a df that hangs is killed after 5 s and the run goes on - hdd null, the filesystem list still there, timeout:df_root (C1)":
+        wbnd["wbnd1"]["collect_errors"] == ["timeout:df_root"] and wbnd["wbnd1"]["hdd"] is None
+        and len(wbnd["wbnd1"]["filesystems"]) > 0 and bnd_cs("wbnd1") < 1500
+        and text("wbnd1_skip.txt") == "df_root" and text("wbnd1_fifo.txt") == "none",
+    "bounded: the next run skips that tag once, and the one after asks again (C1)":
+        wbnd["wbnd2"]["collect_errors"] == ["skipped:df_root"] and wbnd["wbnd2"]["hdd"] is None and text("wbnd2_skip.txt") == ""
+        and wbnd["wbnd3"]["collect_errors"] == [] and isinstance(wbnd["wbnd3"]["hdd"], int),
+    "bounded: a process the kernel still holds keeps its tag skipped while it lives, then it is asked again and syslog says so (C1)":
+        wbnd["wbnd4"]["collect_errors"] == ["stuck:df_fs"] and wbnd["wbnd4"]["filesystems"] == []
+        and (text("wbnd4_skip.txt") or "").startswith("df_fs ")
+        and wbnd["wbnd5"]["collect_errors"] == [] and len(wbnd["wbnd5"]["filesystems"]) > 0 and text("wbnd5_skip.txt") == ""
+        and any("df_fs" in l and "uz skoncil" in l for l in bnd_log.get("wbnd5", [])),
+    "bounded: a hang that leaves a process outside its tree on the FIFO is abandoned at once - stuck:df_root, the run still in time, no FIFO left (C1)":
+        "stuck:df_root" in wbnd["wbnd6"]["collect_errors"] and bnd_cs("wbnd6") < 2000
+        and text("wbnd6_skip.txt") == "df_root" and text("wbnd6_fifo.txt") == "none"
+        and any("mimo jeho strom" in l for l in bnd_log.get("wbnd6", []))
+        and wbnd["wbnd7"]["collect_errors"] == ["skipped:df_root"],
+    "bounded: btrfs, nft, wg, top and logread that hang are each killed at their bound, and what they would have told is unknown, not empty (C1)":
+        wbnd["wbnd8"]["collect_errors"] == ["timeout:btrfs", "timeout:nft", "timeout:wg", "timeout:top", "timeout:logread"]
+        and all(wbnd["wbnd8"][k] is None for k in ("btrfs_errors", "firewall_enabled", "fw_accepted", "fw_dropped",
+                                                   "fw_rejected", "wireguard_peers", "top_cpu_processes", "top_ram_processes",
+                                                   "log_errors_24h"))
+        and wbnd["wbnd8"]["wan_path"]["flowtable_active"] is None
+        and "wan-path.cache" not in (text("wbnd8_priv.txt") or "").split() and bnd_cs("wbnd8") < 4500,
+    "bounded: the next run skips those five once without calling them, and the one after asks them again (C1)":
+        wbnd["wbnd9"]["collect_errors"] == ["skipped:btrfs", "skipped:nft", "skipped:wg", "skipped:top", "skipped:logread"]
+        and wbnd["wbnd9"]["firewall_enabled"] is None and nft_runs.get("wbnd9") == [] and bnd_cs("wbnd9") < 1500
+        and wbnd["wbnd10"]["collect_errors"] == [] and wbnd["wbnd10"]["btrfs_errors"] == 3
+        and wbnd["wbnd10"]["firewall_enabled"] is True and len(wbnd["wbnd10"]["wireguard_peers"]) == 2
+        and len(wbnd["wbnd10"]["top_cpu_processes"]) > 0 and len(nft_runs.get("wbnd10", [])) > 0
+        and text("wbnd10_scratch.txt") == "top.out 0 logread.out 0",
+    "bounded: a child gone just before each of 60 calls interrupts the FIFO's open, and every call is still bounded and answered, ash's \"can't open\" never shown (C1)":
+        wbndl.get("race") == ["60/60"] and "can't open" not in (text("wbndl.txt") or ""),
+    "bounded: a child gone 3 s into a 5 s bound restarts busybox's read -t, the call still ends within the bound and a slice (C1)":
+        (wbndl.get("stretch") or [""])[0] == "124" and 450 <= bndl_cs(wbndl, "stretch", 1) < 700,
+    "bounded: a bound cut short by a stuck call or by the run's deadline is budget, and the next run skips nothing for it (C1)":
+        wbndl.get("capped") == ["124"] and wbndl.get("late") == ["124"]
+        and wbndl.get("errs") == ["timeout:stretch", "budget:capped", "budget:late"] and wbndl.get("skip") == ["stretch"],
+    "bounded: the read-write fallback (the fourth open) answers within a slice and calls a hung tool a timeout, not stuck (C1)":
+        (wbndl_rw.get("rwq") or [""])[:2] == ["0", "quick"] and bndl_cs(wbndl_rw, "rwq", 2) < 200
+        and wbndl_rw.get("rwh") == ["124"] and wbndl_rw.get("errs") == ["timeout:rwh"],
+    "refused: a 400 is followed by a heartbeat of a fixed shape - key, type, version, uptime, the code, the length, no metric (E3)":
+        (lambda h, p: h is not None and set(h) == HB_KEYS and h["agent_key"] == "HBTESTKEY01"
+         and h["agent_type"] == "openwrt" and h["version"] == p["version"] and h["uptime"] == p["uptime"]
+         and h["payload_rejected"] is True and h["rejected_http"] == 400 and h["suspect_keys"] == []
+         and isinstance(h["payload_len"], int) and h["payload_len"] > 1000)(hbeat("wrej1"), wrej["wrej1"])
+        and text("wrej1_rc.txt") == "1" and "(HTTP 400); zivotni signal zapsan. Odpoved:" in (text("wrej1_log.txt") or ""),
+    "refused: the refused minute still counts as not stored in the next report, which brings no heartbeat (E3)":
+        wrej["wrej1b"]["runs_skipped_post"] == 1 and text("wrej1b_hb.json") == "none" and text("wrej1b_rc.txt") == "0",
+    "refused: a 413 brings a heartbeat without the member scan; 401, 500 and 000 bring none (E3)":
+        (hbeat("wrej2") or {}).get("rejected_http") == 413 and (hbeat("wrej2") or {}).get("suspect_keys") == []
+        and all(text(f"{t}_hb.json") == "none" for t in ("wrej3", "wrej4", "wrej5")),
+    "refused: a member that is no JSON is named in the heartbeat, by name only (E3)":
+        wrej6_invalid() and (hbeat("wrej6") or {}).get("suspect_keys") == ["sqm_enabled"]
+        and "podezrele klice: \"sqm_enabled\"" in (text("wrej6_log.txt") or ""),
+    "top: procps prints RES, the resident set in kB, taken as it is (R258)":
+        wrss2["top_ram_processes"] == [{"name": "AdGuardHome", "ram_mb": 20.0, "cpu": 30.0}],
+    "gap: an nft that cannot ask the kernel is unknown, not an empty kernel (R243)":
+        wfw4["firewall_enabled"] is None and wfw4["fw_accepted"] is None,
     # G24: the five claim-defaults (sqm_enabled is the wpath5 check above)
     "gap: nothing is claimed about the DNS resolver when none of them was found":
         [d1[k] for k in ("dns_engine", "dns_encryption", "dns_servers")] == [None, None, None],
@@ -805,21 +1074,39 @@ checks = {
     "gap: a version change drops the relocated identity cache - and the stamp then reads the running version": text("w23_stamp.txt") == w18["version"] != "0.0.0",
     "gap: a version change drops every cache a new parser would read back (Wi-Fi, disks, SMART, WAN path, rates, the modem's session, the old speedtest state) - and nothing else: probe counters and unsent results stay": (text("w23_stale.txt") or "").splitlines() == [f"/tmp/status-agent-openwrt-private/{f}" for f in ("pending.state", "probe-out/1.json", "probe.attempts", "probe.count", "skipped")],
     # WAN e2e #19
-    "gap: remote actions - positive control: signed and allowed, restart_wan runs": act_calls.get("w19_1") == ["/sbin/ifdown wan", "/sbin/ifup wan"] and act_results.get("w19_1") == ["1|executed|WAN restartovano"],
-    "gap: remote actions - what the agent signs is action|ts|nonce of the answer": signed.get("w19_1") == [f"action=restart_wan|ts={resp1['timestamp']}|nonce={resp1['nonce']}"],
+    "gap: remote actions - positive control: signed and allowed, restart_wan runs": act_calls.get("w19_1") == ["/sbin/ifdown wan", "/sbin/ifup wan"] and act_results.get("w19_1") == ["1|executed|Restart WAN vyzadan (ifdown + ifup wan)"],
+    "gap: remote actions - the agent signs action|ts|nonce of the answer: signed so by the harness it runs (w19_1), with one HMAC of two passes": signed.get("w19_1") == ["call ", "call "] and act_results.get("w19_1", [""])[0].startswith("1|executed|"),
     "gap: remote actions are single-use - the same nonce within 60 s is refused, no second ifdown": refused("w19_2", "nonce"),
     "gap: remote actions are allow-listed - signed reboot_router off the list is refused, no reboot": refused("w19_3", "ALLOWED_ACTIONS"),
-    "gap: remote actions - a wrong signature runs nothing": refused("w19_4", "HMAC"),
+    "gap: remote actions - a signature made with another key runs nothing": refused("w19_4", "HMAC") and signed.get("w19_4") == ["call ", "call "],
     "gap: remote actions - a signature 100 s old runs nothing and is not even checked": refused("w19_5", "30s") and signed.get("w19_5") == [],
     "gap: remote actions - positive control: restart_service restarts a plain name (list written with a space)": act_calls.get("w19_6") == ["/etc/init.d/dnsmasq restart"] and act_results.get("w19_6", [""])[0].startswith("6|executed|"),
     "gap: remote actions are path-safe - service_name ../x is refused, nothing under init.d is called": refused("w19_7", "sluzby"),
     "gap: remote actions are allow-listed - an empty ALLOWED_ACTIONS allows nothing": refused("w19_8", "ALLOWED_ACTIONS"),
-    "gap: remote actions are allow-listed - a cfg without the line keeps the default list": act_results.get("w19_11") == ["11|executed|DHCP najem na WAN obnoven"],
-    "gap: remote actions are single-use - a nonce used 100 s ago is free again": act_results.get("w19_9") == ["9|executed|DHCP najem na WAN obnoven"],
+    "gap: remote actions are allow-listed - a cfg without the line keeps the default list": act_results.get("w19_11") == ["11|executed|Obnoveni DHCP najmu na WAN vyzadano"],
+    "gap: remote actions are single-use - a nonce used 100 s ago is free again": act_results.get("w19_9") == ["9|executed|Obnoveni DHCP najmu na WAN vyzadano"],
+    "actions: an interface netifd does not know is a failed action, nothing is run - ifup itself would exit 0 (w19_19, R43)":
+        act_calls.get("w19_19") == [] and act_results.get("w19_19") == ["19|failed|Rozhrani wg0 netifd nezna, nic se nedelo"],
+    "actions: a failing ifup is a failed action with both exit codes, and ifup still follows ifdown (w19_23, R43)":
+        act_calls.get("w19_23") == ["/sbin/ifdown wg0", "/sbin/ifup wg0"]
+        and act_results.get("w19_23") == ["23|failed|Selhalo: ifdown wg0 rc=0, ifup wg0 rc=1"],
+    "actions: reconnect_pppoe on a DHCP line runs nothing and says why (w19_20, R43)":
+        act_calls.get("w19_20") == [] and act_results.get("w19_20") == ["20|failed|WAN nema proto pppoe (ma 'dhcp'), nic se nedelo"],
+    "actions: a service whose restart fails is a failed action (w19_21, R43)":
+        act_calls.get("w19_21") == ["/etc/init.d/dnsmasq restart"]
+        and act_results.get("w19_21") == ["21|failed|Restart sluzby 'dnsmasq' skoncil chybou (rc=1)"],
+    "actions: a renew netifd refuses is a failed action (w19_22, R43)":
+        act_calls.get("w19_22") == ["ubus call network.interface.wan renew"]
+        and act_results.get("w19_22") == ["22|failed|Selhalo: ubus renew rc=4"],
+    "actions: the agent's HMAC-SHA256 is RFC 2104 - ten vectors on busybox equal Python's hmac, and different keys give different MACs (R259)":
+        len(hmac_got) == len(hmac_expected) == 10 and hmac_got == hmac_expected and len(set(hmac_got)) == 10,
+    "actions: a sha256sum that gives no digest is no verdict on the signature - refused with that reason, nothing run, no nonce burnt (w19_24, R259)":
+        act_calls.get("w19_24") == [] and text("w19_24_nonce.txt") == "0"
+        and act_results.get("w19_24") == ["24|failed|Podpis nelze overit: sha256sum nebo hexdump na routeru chybi nebo nefunguje"],
     "gap: remote actions - a timestamp that is not a number runs nothing, signs nothing and does not end the run": text("w19_10_exit.txt") == "0" and act_calls.get("w19_10") == [] and act_results.get("w19_10") == [] and signed.get("w19_10") == [] and "arithmetic" not in (text("w19_10.err") or ""),
     "gap: private directory planted as a symlink in both places - replaced by a real 0700 directory, nothing written behind the link": text("wpriv_dirmode.txt") == "drwx------" and text("wpriv_mode.txt") == "-rw-------" and text("wpriv_planted.txt") == "" and load("wpriv.json").get("version") == d["version"],
     "gap: the response seam is read on one line, and that line asks for --dry-run": (text("seam_guard.txt") or "").splitlines() == ['[ "$DRY_RUN" = "1" ] && [ -n "$STATUS_TEST_RESPONSE" ] && BK_TEST_RESPONSE="$STATUS_TEST_RESPONSE"'],
-    "gap: a run on a canned answer still prints the whole payload": all(load(f"w19_{i}.json").get("version") == d["version"] for i in range(1, 12)),
+    "gap: a run on a canned answer still prints the whole payload": all(load(f"w19_{i}.json").get("version") == d["version"] for i in (*range(1, 12), 19, 20, 21, 22, 23, 24)),
 }
 
 # --- W1-C3: the error lines behind log_errors_24h (wlog1..wlog8) ---
@@ -833,7 +1120,7 @@ def stub_now(name):
         return int(rows[0].split()[1]) if len(rows) == 1 else None
     except (IndexError, ValueError):
         return None
-wl = {i: payload(f"wlog{i}") for i in range(1, 10)}
+wl = {i: payload(f"wlog{i}") for i in range(1, 11)}
 n1, n2 = stub_now("wlog1_now.txt"), stub_now("wlog2_now.txt")
 LOG_KEYS = ("log_errors_24h", "log_warnings_24h", "log_window_secs", "log_errors_recent", "log_lines_state")
 exp_pii = None if n1 is None else [
@@ -908,6 +1195,9 @@ checks.update({
         exp_cut is not None and wl[9]["log_errors_recent"] == exp_cut and "198.51" not in json.dumps(wl[9]["log_errors_recent"]),
     "log: bez logu jsou všechna pole null - ne 0 a ne [] (wlog8)":
         [wl[8][k] for k in LOG_KEYS] == [None, None, None, None, "on"],
+    # R190: user.*, authpriv.*, local*.* and crit/alert/emerg were not errors.
+    "log: chyby a varování každé facility, i crit, alert a emerg; notice a soubor .err nic (wlog10)":
+        (wl[10]["log_errors_24h"], wl[10]["log_warnings_24h"]) == (6, 3),
 })
 # --- WW-07, IO-03, IO-11, WW-04, IO-07: waits and writes ---
 # (openwrt-stubs/run-in-container.sh: wtake*, wskip*, wlp*, wdl*, wupd*)
@@ -1064,12 +1354,14 @@ checks.update({
 # file, or one that outgrows a page, raises it in its own commit, with the
 # reason there. 0.1.11: 28 - uplink.ring (the counter snapshots the speedtest
 # uplink is judged on) and uplink.cache (the verdict of a result not yet
-# acknowledged), one page each.
-FORK_BUDGET = 200
+# acknowledged), one page each. 0.1.15: 29 - fdb.cache (the bridge's client
+# counts, kept for 300 s); the bounded calls' scratch files are left empty,
+# no page, and their FIFO is no regular file.
+FORK_BUDGET = 183
 FORK_SLACK = 9
 MAX_RSS_KB = 6144
 SHELL_ANON_KB = 768
-PRIV_MAX_PAGES = 28
+PRIV_MAX_PAGES = 29
 def bud(name):
     """(forks or None, CPU ms by wait4, max RSS kB) of a run under `time`."""
     forks = text(f"{name}_forks.txt")
@@ -1305,6 +1597,7 @@ hl_calls = by_run("hilink_calls.log")
 def lte(p, *keys):
     return None if p is None else [p.get(k, "MISSING") for k in keys]
 wlte1, wlte2 = maybe("wlte1"), maybe("wlte2")
+wlte3, wlte4, wlte5 = maybe("wlte3"), maybe("wlte4"), maybe("wlte5")
 help_text = text("help.txt") or ""
 checks.update({
     "lte_api: LTE_API=off asks the modem nothing at all, and netifd's view of the link is still reported (wlte1)":
@@ -1313,6 +1606,13 @@ checks.update({
         lte(wlte1, "lte_rsrp", "lte_connected", "lte_sim_state", "lte_conn_code", "lte_carrier") == [None] * 5,
     "lte_api: any other value is auto - a typo does not switch the modem off (wlte2)":
         len(hl_calls.get("wlte2") or []) == 4 and lte(wlte2, "lte_rsrp", "lte_connected") == [-85, True],
+    "lte_api: a QMI link has no web API and is asked nothing; netifd's view of it is still reported (wlte3, R236)":
+        hl_calls.get("wlte3") == [] and lte(wlte3, "lte_up", "lte_ipv4", "lte_rsrp") == [True, "192.168.8.100", None],
+    "lte_api: a Wi-Fi client uplink (phy80211) is no modem - its upstream router is asked nothing (wlte5, R236)":
+        hl_calls.get("wlte5") == [] and lte(wlte5, "lte_up", "lte_rsrp") == [True, None],
+    "lte_api: the web API is asked at the gateway of the link's default route (wlte4, R236)":
+        len(hl_calls.get("wlte4") or []) == 4 and all("//192.168.8.254/api/" in c for c in hl_calls["wlte4"])
+        and lte(wlte4, "lte_rsrp", "lte_connected") == [-85, True],
     "help: --dry-run says it asks the modem and the radios like a cron run and skips only the POST, actions and update; LTE_API=off is named":
         "pta se modemu i Wi-Fi radii" in help_text and "vynecha jen odeslani, vzdalene akce a aktualizaci" in help_text
         and "LTE_API=off" in help_text,
@@ -1373,6 +1673,84 @@ checks.update({
         hl_calls.get("wdead") == hl_expect("monitoring/status")
         and lte(hlp["wdead"], "lte_connected", "lte_rsrp", "lte_up") == [None, None, True],
     "hilink: the session and the token are in no log, payload or other file the runs leave": hl_secret_files == [],
+})
+# A value that is no JSON number is null on its own (wnum1, wjnum). 0.1.13
+# kept 0-9 . - from anywhere in the modem's text and let 007, 1. and 1.2.3
+# through; json refuses each of them as the server does, and with one of them
+# the whole minute report was lost. strict() is that json: NaN and Infinity,
+# which Python takes by default, are refused too.
+def strict(name):
+    def no_constant(c):
+        raise ValueError(c)
+    try:
+        return json.load(open(f"{out}/{name}.json"), parse_constant=no_constant)
+    except (FileNotFoundError, ValueError):
+        return None
+wnum1 = strict("wnum1")
+WJNUM = ("u[0]=y u[10]=y u[123456789012345678]=y u[]=n u[007]=n u[08]=n u[1.2.3]=n u[-5]=n u[1234567890123456789]=n"
+         " j[0]=y j[-0]=y j[7]=y j[-95]=y j[12.5]=y j[-10.0]=y j[0.05]=y j[1234567]=y"
+         " j[]=n j[-]=n j[--]=n j[007]=n j[01]=n j[00.5]=n j[1.]=n j[-1.]=n j[.5]=n j[-.5]=n j[1.2.3]=n"
+         " j[-95-97]=n j[0x1A2B]=n j[1e5]=n j[inf]=n j[nan]=n j[0123]=n j[1 2]=n"
+         " x[-85dBm]=-85 x[-6.0dB]=-6.0 x[&gt;=-51dBm]=-51 x[&lt;=-140dBm]=-140 x[-95 dBm]=-95 x[ -85dBm ]=-85"
+         " x[-95dBm/-97dBm]=null x[0x1A2B3C]=null x[1234ABCD]=null x[007]=null x[12.]=null x[Unknown]=null x[N/A]=null x[]=null")
+checks.update({
+    "number: a modem that garbles its numbers no longer voids the report - the payload is JSON the server takes (wnum1)":
+        wnum1 is not None and all(v != "null" for v in wnum1.values()),
+    "number: two RSRP values, 1.2.3, 007, a hex PCI, a cell id ending in a dot and codes with a leading zero are each null (wnum1)":
+        lte(wnum1, "lte_rsrp", "lte_rsrq", "lte_sinr", "lte_pci", "lte_cell_id",
+            "lte_conn_code", "lte_service_code", "lte_sim_pin_left") == [None] * 8,
+    "number: ... while RSSI's bound >=-51dBm keeps its -51, and the plain codes and the rest of the modem's answer stay (wnum1)":
+        lte(wnum1, "lte_rssi", "lte_sim_status_code", "lte_sim_code", "lte_sim_state", "lte_band", "lte_plmn", "lte_carrier")
+        == [-51, 1, 257, "ready", "B20", "23001", "T-Mobile CZ"],
+    "number: connection code 0901 is not 901 - the registration is unknown, not connected (wnum1)":
+        lte(wnum1, "lte_connected") == [None],
+    "number: bk_uint, bk_jnum and bk_xml_num on busybox ash - JSON's grammar, dB or dBm after the number, anything else null (wjnum)":
+        " ".join((text("wjnum.txt") or "").split()) == WJNUM and err("wjnum") == "",
+})
+# The cfg's integers (wcfg1..5, wcfgu). 0.1.13 read a leading 0 as octal:
+# 08 and SMART 090 ended the run (no payload), 024 went out as a bare 024
+# that json refuses like the server does (maybe() is None), and 0 asked the
+# modem for the operator every run.
+wcfg = {n: maybe(f"wcfg{n}") for n in "12345"}
+def heavy(n):
+    return None if wcfg[n] is None else wcfg[n].get("heavy_op_interval_hours")
+def plmn_asked(tag):
+    return any(c.endswith("net/current-plmn") for c in hl_calls.get(tag) or [])
+def cfg_ended(tag):
+    """busybox's words for an octal number in $(( )) and a long one in `[`."""
+    return re.search(r"arithmetic|out of range", err(tag)) is not None
+WCFGU = ("[08]=8 [024]=24 [0]=1 [000]=1 [1]=1 [168]=168 [169]=168 [999999999]=168 [000000000008]=8"
+         " [99999999999999999999]=168 []=24 [abc]=24 [-1]=24 [7.5]=24 smart[090]=90 timeout[010]=10")
+checks.update({
+    "cfg: HEAVY_OP_INTERVAL_HOURS=08 is 8 h, not an octal error that ends the run before its first log line (wcfg1)":
+        heavy("1") == 8 and not cfg_ended("wcfg1"),
+    "cfg: 024 is 24 h and goes out as a plain 24 - a bare 024 made the server refuse every report (wcfg2)":
+        heavy("2") == 24 and '"heavy_op_interval_hours": 24,' in (text("wcfg2.json") or ""),
+    "cfg: 0 is 1 h, no longer every minute - the cold run asks for the operator, the next one has it cached (wcfg3, wcfg4)":
+        heavy("3") == heavy("4") == 1 and plmn_asked("wcfg3") and not plmn_asked("wcfg4")
+        and hl_calls.get("wcfg4") == hl_expect("monitoring/status", "device/signal"),
+    "cfg: SMART 090 and 010 in the cfg and 20 digits from the environment do not end the run, the interval is 168 h (wcfg5)":
+        heavy("5") == 168 and not cfg_ended("wcfg5"),
+    "cfg: bk_cfg_uint on busybox ash - a leading 0 is decimal, 0 is the floor, more than 9 digits the ceiling, junk the default (wcfgu)":
+        " ".join((text("wcfgu.txt") or "").split()) == WCFGU and err("wcfgu") == "",
+})
+# --register's token file (wreg1). 0.1.13 opened /tmp/status-agent-register.$$
+# with a plain `>`: a file another user had made under a guessed PID kept its
+# owner and mode, and that user read the token. The modes are read in the
+# container, where they are still root's (see the end of run-in-container.sh).
+# The wget's parent is the agent, and the suffix must not be its PID: a
+# six-digit $$ fits the name pattern as well as mktemp's characters do.
+wreg_wget = (text("wreg1_wget.txt") or "").splitlines()
+wreg_cfg = (text("wreg1_cfg.txt") or "").splitlines()
+wreg_name = re.fullmatch(r"file /tmp/status-agent-register\.([A-Za-z0-9]{6})", wreg_wget[0]) if wreg_wget else None
+wreg_ppid = re.fullmatch(r"ppid ([0-9]+)", wreg_wget[3]) if len(wreg_wget) == 4 else None
+checks.update({
+    "register: the token goes out from a file mktemp made - a name nobody can guess, 0600, the body in it and not in argv (wreg1)":
+        wreg_name is not None and wreg_ppid is not None and wreg_name.group(1) != wreg_ppid.group(1)
+        and wreg_wget[1:3] == ["-rw-------", "body"],
+    "register: ... nothing of it is left in /tmp, and the key is in the cfg next to the agent, 0600 (wreg1)":
+        text("wreg1_left.txt") == "" and wreg_cfg == ["-rw-------", 'API_URL="http://localhost:9/"', 'AGENT_KEY="K"']
+        and "OK: Router zaregistrovan" in (text("wreg1.txt") or "") and err("wreg1") == "",
 })
 # What went to syslog: bin/logger writes "TAG: MESSAGE" per call to
 # logger.log, and the runs that are checked file theirs by "# TAG" lines.

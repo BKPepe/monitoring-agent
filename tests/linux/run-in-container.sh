@@ -14,11 +14,13 @@ cd /agent
 python3 /agent/fake_ts3.py &
 ts3_pid=$!
 sleep 1
+# The busy `yes` runs through both runs: a process's CPU is its ticks between
+# two runs, so the ranking has it only when the first run saw it too.
+nproc > /work/out/nproc.txt
+yes > /dev/null & yp=$!
 bash agent.sh --dry-run > /work/out/sh1.json 2>/work/out/sh1.err
 python3 agent.py --dry-run > /work/out/py1.json 2>/work/out/py1.err
-sleep 2
-yes > /dev/null & yp=$!
-sleep 1
+sleep 3
 bash agent.sh --dry-run > /work/out/sh2.json 2>/work/out/sh2.err
 python3 agent.py --dry-run > /work/out/py2.json 2>/work/out/py2.err
 kill "$yp"
@@ -33,6 +35,20 @@ chmod +x /agent/nopython/python3
 PATH="/agent/nopython:$PATH" bash agent.sh --dry-run > /work/out/sh3.json 2>/work/out/sh3.err
 
 kill "$ts3_pid" 2>/dev/null || true
+
+# A stopped virtual server carries no client counts (R81), and without the
+# permission for serverlist the agents ask each port with "use port=N" and
+# "serverinfo", which answers only after the "use" line's own ok (R246).
+for mode in offline denied; do
+    BK_FAKE_TS3_MODE=$mode python3 /agent/fake_ts3.py & ts3_pid=$!
+    sleep 1
+    bash agent.sh --dry-run > "/work/out/sh_ts3_$mode.json" 2>"/work/out/sh_ts3_$mode.err"
+    PATH="/agent/nopython:$PATH" bash agent.sh --dry-run > "/work/out/shnc_ts3_$mode.json" 2>"/work/out/shnc_ts3_$mode.err"
+    python3 agent.py --dry-run > "/work/out/py_ts3_$mode.json" 2>"/work/out/py_ts3_$mode.err"
+    kill "$ts3_pid" 2>/dev/null || true
+    wait "$ts3_pid" 2>/dev/null || true
+done
+
 if grep -qi traceback /work/out/py1.err /work/out/py2.err; then cat /work/out/py2.err >&2; exit 1; fi
 
 # cron's environment: PATH=/usr/bin:/bin and nothing else. A tool in an sbin
@@ -51,6 +67,23 @@ env -i PATH=/usr/bin:/bin HOME=/root bash /cron/c/agent.sh --dry-run > /work/out
 python3 /cron/i/agent.py --dry-run > /work/out/cron_py_i.json 2>/work/out/cron_py_i.err
 env -i PATH=/usr/bin:/bin HOME=/root python3 /cron/c/agent.py --dry-run > /work/out/cron_py_c.json 2>/work/out/cron_py_c.err
 rm -f /usr/sbin/zerotier-cli
+
+# A NUT server with a fractional charge: "99.5" lost its point and read 995 %.
+mkdir -p /ups/bin
+printf '#!/bin/sh\ncase "$1" in -l) echo myups ;; *) printf "battery.charge: 99.5\\nups.status: OL\\n" ;; esac\n' > /ups/bin/upsc
+chmod +x /ups/bin/upsc
+PATH="/ups/bin:$PATH" bash agent.sh --dry-run > /work/out/sh_ups.json 2>/work/out/sh_ups.err
+PATH="/ups/bin:$PATH" python3 agent.py --dry-run > /work/out/py_ups.json 2>/work/out/py_ups.err
+
+# A run as an ordinary user: /proc/1/io is root's alone, and the agent read
+# "the kernel cannot account I/O" from not being able to open it.
+mkdir -p /nonroot && cp agent.sh /nonroot/ && chown -R nobody /nonroot
+su -s /bin/bash nobody -c "bash /nonroot/agent.sh --dry-run" > /work/out/sh_nonroot.json 2>/work/out/sh_nonroot.err
+
+# agent.sh's functions on their own, on this image's bash and awk.
+bash /harness/agent_sh_units.sh /agent/agent.sh > /work/out/sh_units.txt 2>&1 \
+    || { cat /work/out/sh_units.txt >&2; exit 1; }
+tail -n 1 /work/out/sh_units.txt
 
 # agent.py's unit tests, on this image's Python.
 BK_AGENT_PY=/agent/agent.py python3 -m unittest discover -s /work/tests -p 'test_agent_py.py' > /work/out/py_unit.txt 2>&1 \

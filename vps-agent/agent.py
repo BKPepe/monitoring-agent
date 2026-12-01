@@ -99,7 +99,7 @@ if os.path.exists(cfg_path):
     except Exception:
         pass
 
-AGENT_VERSION = "0.1.3"
+AGENT_VERSION = "0.1.4"
 
 # --selfcheck: the updater runs a freshly downloaded copy this way before it
 # replaces the running agent (see self_update). It is the whole collection of
@@ -127,9 +127,23 @@ if SELFCHECK:
     # Not needed to build a payload, and this output is not a report.
     AGENT_KEY = ""
 
+# Between-run state and caches live next to the script (a root-owned
+# directory), not in the world-writable /tmp where any local user could
+# pre-create them. Two exceptions: the read-only Docker mount, and an agent
+# running as a user who cannot write beside the script - there every state
+# write would fail silently and CPU, network and fork rate would stay null
+# forever, which is worse than the /tmp exposure. The fallback says so in
+# the log rather than degrading quietly. It covers the log and every
+# counter file: it used to cover only STATE_DIR, and the network, disk I/O
+# and fork counters and the log still tried the script's directory.
+if SELFCHECK:
+    STATE_DIR = _data_dir
+else:
+    STATE_DIR = '/tmp' if (DOCKER_MODE or not os.access(_script_dir, os.W_OK)) else _script_dir
+STATE_DIR_FALLBACK = STATE_DIR == '/tmp' and not DOCKER_MODE
+_data_dir = STATE_DIR
+
 LOG_FILE = os.path.join(_data_dir, 'agent.log')
-# V Docker režimu je adresář se skriptem připojený read-only, proto se stavový
-# soubor pro výpočet síťové propustnosti ukládá vždy do /tmp.
 # --dry-run / --print: collect, print the JSON to stdout, send nothing. A dry
 # run keeps its own state series (".dryrun" suffix): run by hand between two
 # cron ticks it used to overwrite the counters, and the next cron report
@@ -138,19 +152,6 @@ LOG_FILE = os.path.join(_data_dir, 'agent.log')
 DRY_RUN = '--dry-run' in sys.argv or '--print' in sys.argv or SELFCHECK
 _STATE_SUFFIX = '.dryrun' if DRY_RUN else ''
 NET_STATE_FILE = ('/tmp/status-agent-net.state' if DOCKER_MODE else os.path.join(_data_dir, 'agent_net.state')) + _STATE_SUFFIX
-
-# Between-run state and caches live next to the script (a root-owned
-# directory), not in the world-writable /tmp where any local user could
-# pre-create them. Two exceptions: the read-only Docker mount, and an agent
-# running as a user who cannot write beside the script - there every state
-# write would fail silently and CPU, network and fork rate would stay null
-# forever, which is worse than the /tmp exposure. The fallback says so in
-# the log rather than degrading quietly.
-if SELFCHECK:
-    STATE_DIR = _data_dir
-else:
-    STATE_DIR = '/tmp' if (DOCKER_MODE or not os.access(_script_dir, os.W_OK)) else _script_dir
-STATE_DIR_FALLBACK = STATE_DIR == '/tmp' and not DOCKER_MODE
 
 # Self-update bookkeeping sits next to the script itself and is named after
 # it, so agent.sh and agent.py installed in one directory never share a file.
@@ -255,12 +256,7 @@ def get_cpu_usage():
                 lines = f.readlines()
             for line in lines:
                 if line.startswith('cpu '):
-                    fields = [float(x) for x in line.strip().split()[1:]]
-                    iowait = fields[4] if len(fields) > 4 else 0.0
-                    idle = fields[3] + iowait
-                    steal = fields[7] if len(fields) > 7 else 0.0
-                    total = sum(fields)
-                    return idle, steal, iowait, total
+                    return cpu_times(line)
         except IOError:
             pass
         return None, None, None, 0.0
@@ -670,6 +666,41 @@ def get_temperature():
         pass
     return round(max_temp, 1) if max_temp is not None else None
 
+# Azure's fixed chassis asset tag: every Hyper-V guest says "Microsoft" in
+# its DMI, only an Azure one carries this tag.
+AZURE_ASSET_TAG = '7783-7084-3265-9085-8269-3286-77'
+
+
+def cloud_provider_from_dmi(sys_vendor, product_name, bios_vendor, chassis_asset_tag):
+    """The cloud provider a host's DMI names, or None.
+
+    Only a marker no other host carries counts. "Microsoft" in the vendor is
+    any Hyper-V guest, so Azure needs its asset tag; a plain hypervisor (Xen,
+    KVM, QEMU) names no provider. A guess shown as a fact said "Azure" for
+    every Hyper-V machine.
+    """
+    if (chassis_asset_tag or '').strip() == AZURE_ASSET_TAG:
+        return 'Azure'
+    text = ' '.join((sys_vendor or '', product_name or '', bios_vendor or '')).lower()
+    for hint, name in (('amazon', 'AWS'), ('google', 'Google Cloud'), ('digitalocean', 'DigitalOcean'),
+                       ('hetzner', 'Hetzner'), ('vultr', 'Vultr'), ('linode', 'Linode'),
+                       ('scaleway', 'Scaleway')):
+        if hint in text:
+            return name
+    return None
+
+
+def cpu_times(line):
+    """(idle, steal, iowait, total) of a "cpu " line of /proc/stat. The total
+    is the eight time fields user..steal: guest and guest_nice are already
+    inside user and nice, and summing every field counted them twice."""
+    fields = [float(x) for x in line.strip().split()[1:]]
+    iowait = fields[4] if len(fields) > 4 else 0.0
+    idle = fields[3] + iowait
+    steal = fields[7] if len(fields) > 7 else 0.0
+    return idle, steal, iowait, sum(fields[:8])
+
+
 def get_system_identity():
     """Statická identita hostitele kešovaná v RAM."""
     cache_file = os.path.join(STATE_DIR, 'vps_agent_identity.json' + _STATE_SUFFIX)
@@ -734,24 +765,19 @@ def get_system_identity():
     except Exception:
         pass
 
-    # Best-effort rozpoznání cloud poskytovatele dle DMI řetězců - nepokrývá
-    # všechny poskytovatele (OVH typicky vystavuje jen obecné KVM DMI bez
-    # rozlišujícího řetězce), jde o orientační informaci, ne spolehlivý fakt.
+    # The cloud provider, only from a marker no other host carries
+    # (cloud_provider_from_dmi). Providers without one (OVH shows plain KVM)
+    # stay null.
     try:
-        dmi_text = ''
-        for dmi_file in ('/sys/class/dmi/id/sys_vendor', '/sys/class/dmi/id/product_name', '/sys/class/dmi/id/bios_vendor'):
+        dmi = {}
+        for name in ('sys_vendor', 'product_name', 'bios_vendor', 'chassis_asset_tag'):
+            dmi_file = '/sys/class/dmi/id/' + name
+            dmi[name] = ''
             if os.path.exists(dmi_file):
                 with open(dmi_file, 'r') as f:
-                    dmi_text += f.read().strip().lower() + ' '
-        provider_hints = [
-            ('amazon', 'AWS'), ('google', 'Google Cloud'), ('microsoft', 'Azure'),
-            ('digitalocean', 'DigitalOcean'), ('hetzner', 'Hetzner'),
-            ('vultr', 'Vultr'), ('linode', 'Linode'), ('scaleway', 'Scaleway'),
-        ]
-        for hint, name in provider_hints:
-            if hint in dmi_text:
-                identity['cloud_provider'] = name
-                break
+                    dmi[name] = f.read().strip()
+        identity['cloud_provider'] = cloud_provider_from_dmi(
+            dmi['sys_vendor'], dmi['product_name'], dmi['bios_vendor'], dmi['chassis_asset_tag'])
     except Exception:
         pass
 
@@ -856,6 +882,9 @@ def get_process_snapshot(limit=5):
         except Exception:
             clk_tck = 100
         elapsed = max(0.1, time.monotonic() - mono_prev)
+        # A share of the whole machine, as the system CPU and the other
+        # agents count it: per core, a process busy on one of eight read 100 %.
+        ncpu = os.cpu_count() or 1
         for pid, (state, ticks2) in stats2.items():
             # The agent itself never belongs in its own ranking.
             if pid == self_pid or pid not in prev_state or state == 'Z':
@@ -864,7 +893,7 @@ def get_process_snapshot(limit=5):
             delta_ticks = ticks2 - ticks1
             if delta_ticks <= 0:
                 continue
-            cpu_pct = round(((delta_ticks / clk_tck) / elapsed) * 100, 1)
+            cpu_pct = round(((delta_ticks / clk_tck) / elapsed / ncpu) * 100, 1)
             cpu_deltas.append({'name': names.get(pid, f'pid-{pid}'), 'cpu': cpu_pct, 'ram_mb': ram_mb(pid)})
 
     cpu_deltas.sort(key=lambda x: x['cpu'], reverse=True)
@@ -877,23 +906,30 @@ def get_process_snapshot(limit=5):
 
     return zombie_count, top_cpu, top_ram
 
-def get_network_bytes():
+# A tunnel's traffic (WireGuard, Tailscale, OpenVPN's tun/tap, ZeroTier,
+# IPsec, GRE) already crossed the physical interface once; counted again it
+# doubled a server's traffic for every byte sent through a VPN.
+_UNCOUNTED_IFACES = ('veth', 'docker', 'br-', 'wg', 'tailscale', 'tun', 'tap', 'zt', 'ipsec', 'vti',
+                     'ip_vti', 'ip6_vti', 'gre', 'gretap', 'ip6gre', 'sit', 'ip6tnl')
+
+
+def get_network_bytes(path='/proc/net/dev'):
     """
-    Vrátí (rx_bytes, tx_bytes, error_count) součet přes všechna síťová rozhraní kromě
-    loopbacku a virtuálních Docker rozhraní. error_count sčítá rx_errs+rx_drop+tx_errs+tx_drop.
+    Vrátí (rx_bytes, tx_bytes, error_count) součet přes síťová rozhraní kromě
+    loopbacku, kontejnerů a tunelů. error_count sčítá rx_errs+rx_drop+tx_errs+tx_drop.
     """
     rx_total = 0
     tx_total = 0
     err_total = 0
     try:
-        with open('/proc/net/dev', 'r') as f:
+        with open(path, 'r') as f:
             lines = f.readlines()[2:]
         for line in lines:
             if ':' not in line:
                 continue
             iface, rest = line.split(':', 1)
             iface = iface.strip()
-            if iface == 'lo' or iface.startswith(('veth', 'docker', 'br-')):
+            if iface == 'lo' or iface.startswith(_UNCOUNTED_IFACES):
                 continue
             fields = rest.split()
             rx_total += int(fields[0])
@@ -985,9 +1021,12 @@ def _probe_smart_status():
     except Exception:
         return "N/A", False
     if not drives:
-        return "OK (Nebyly detekovány fyzické disky)", True
+        # No disk is no verdict, and listing them costs nothing: asked again
+        # next run, so a disk attached later is not unseen for a day.
+        return "N/A (Nebyly detekovány fyzické disky)", False
     failed = []
     unknown = []
+    timed_out = []
     for drive in drives:
         try:
             # -n standby: do not spin a sleeping drive up just to ask how it feels.
@@ -996,7 +1035,10 @@ def _probe_smart_status():
         except FileNotFoundError:
             return "N/A (smartctl chybí)", False
         except subprocess.TimeoutExpired:
-            return f"N/A (SMART neodpověděl pro /dev/{drive})", False
+            # One slow drive is no verdict on the others: a failing one after
+            # it was never asked when this returned here.
+            timed_out.append(drive)
+            continue
         except Exception:
             unknown.append(drive)
             continue
@@ -1012,8 +1054,12 @@ def _probe_smart_status():
             unknown.append(drive)
     # A failing disk wins even when another gave no verdict - an early return
     # on the first silent drive used to hide the failing one behind it.
+    # A drive that timed out is asked again next run, so nothing is kept.
+    final = not timed_out
     if failed:
-        return "WARNING (Disk /dev/" + ", /dev/".join(failed) + " selhal v SMART)", True
+        return "WARNING (Disk /dev/" + ", /dev/".join(failed) + " selhal v SMART)", final
+    if timed_out:
+        return "N/A (SMART neodpověděl pro /dev/" + ", /dev/".join(timed_out) + ")", False
     if unknown:
         return "N/A (SMART nedostupné pro /dev/" + ", /dev/".join(unknown) + ")", True
     return "OK", True
@@ -2149,4 +2195,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-# bk-agent-end 0.1.3
+# bk-agent-end 0.1.4

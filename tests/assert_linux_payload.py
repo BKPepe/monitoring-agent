@@ -35,6 +35,16 @@ for kind, label in (("sh2", "bash agent via python3"), ("sh3", "bash agent via n
     )
     check(f"teamspeak: {label} decodes the escaped name", first.get("name") == "Blood Kings")
 
+# A stopped virtual server is left out, not stored as 0/0 (R81); without the
+# serverlist permission the per-port fallback still reads the server (R246).
+for kind, label in (("sh", "bash agent via python3"), ("shnc", "bash agent via nc"), ("py", "python agent")):
+    for mode in ("offline", "denied"):
+        servers = json.load(open(f"{out}/{kind}_ts3_{mode}.json")).get("teamspeak_servers") or []
+        # agent.py asks serverlist only: without the permission it has none.
+        want = [] if (kind, mode) == ("py", "denied") else [(9987, 7, 32)]
+        check(f"teamspeak {mode}: {label} lists {'nothing' if not want else 'only the running server, 7/32'}",
+              [(s.get("port"), s.get("clients_online"), s.get("clients_max")) for s in servers] == want)
+
 # cron's bare environment (env -i PATH=/usr/bin:/bin) against an ordinary
 # run: the agents add the sbin directories themselves, so what one measures
 # the other measures too. zerotier-cli is a stub in /usr/sbin.
@@ -46,9 +56,27 @@ for kind in ("sh", "py"):
     lost = sorted(k for k in measured if rc.get(k) is None)
     check(f"{kind}: everything measured in an ordinary run is measured under cron's env{' (lost: ' + ', '.join(lost) + ')' if lost else ''}", not lost)
 
+# A fractional battery charge is a percentage, not ten times one.
+for kind in ("sh", "py"):
+    ups = json.load(open(f"{out}/{kind}_ups.json"))
+    check(f"{kind}: UPS charge 99.5 is 99 %, status OL", ups.get("ups_battery_pct") == 99 and ups.get("ups_status") == "OL")
+
+# I/O accounting is the kernel's, not the user's: the same answer as root.
+nonroot = json.load(open(f"{out}/sh_nonroot.json"))
+check("sh: io_accounting as an ordinary user is root's answer",
+      nonroot.get("io_accounting") == json.load(open(f"{out}/sh2.json")).get("io_accounting"))
+
 sh2 = json.load(open(f"{out}/sh2.json"))
 top = sh2["top_cpu_processes"]
-check("sh: the busy `yes` tops the CPU ranking", bool(top) and top[0]["name"] == "yes" and top[0]["cpu"] >= 50)
+# A share of the whole machine: `yes` keeps one core busy, so 100 % / cores,
+# with room for the scheduler.
+ncpu = max(1, int(open(f"{out}/nproc.txt").read().strip() or 1))
+check(f"sh: the busy `yes` tops the CPU ranking as a share of {ncpu} cores",
+      bool(top) and top[0]["name"] == "yes" and 50 / ncpu <= top[0]["cpu"] <= 100 / ncpu + 5)
+pytop = json.load(open(f"{out}/py2.json"))["top_cpu_processes"]
+check(f"py: the busy `yes` tops the CPU ranking as a share of {ncpu} cores",
+      bool(pytop) and pytop[0]["name"] == "yes" and 50 / ncpu <= pytop[0]["cpu"] <= 100 / ncpu + 5)
+check("sh: the first run has no CPU ranking to compare with", json.load(open(f"{out}/sh1.json"))["top_cpu_processes"] == [])
 check("sh: top entries carry both cpu and ram_mb", all("cpu" in p and "ram_mb" in p for p in top))
 print(f"{'all passed' if not failed else str(len(failed)) + ' failed'}")
 sys.exit(1 if failed else 0)

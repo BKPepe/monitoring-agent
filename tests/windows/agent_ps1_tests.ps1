@@ -66,7 +66,7 @@ try {
 # exercise the shipped code, not a copy.
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($fn.Name -in @("Test-ServiceName", "Compare-AgentVersion", "Test-AgentSentinel", "Get-UnixNow", "Save-StateText",
-            "Get-RejectedLines", "Test-RejectedSha", "Add-RejectedSha")) {
+            "Get-RejectedLines", "Test-RejectedSha", "Add-RejectedSha", "Get-NetstatListenPorts")) {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
 }
@@ -83,6 +83,23 @@ Check "version: 0.0.9 older than 0.1.0" ((Compare-AgentVersion "0.0.9" "0.1.0") 
 Check "version: '1.0-beta' unparsable" ($null -eq (Compare-AgentVersion "1.0-beta" "0.1.0"))
 Check "version: '' unparsable" ($null -eq (Compare-AgentVersion "" "0.1.0"))
 Check "version: '0.1.1\n' unparsable" ($null -eq (Compare-AgentVersion "0.1.1`n" "0.1.0"))
+
+# netstat's state column is localized; the listening sockets are told by the
+# foreign address (R247). Nothing readable is null, not "nothing listens".
+$nsEn = @("Active Connections", "", "  Proto  Local Address          Foreign Address        State",
+    "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING",
+    "  TCP    127.0.0.1:5939         0.0.0.0:0              LISTENING",
+    "  TCP    10.0.0.5:49702         203.0.113.10:443           ESTABLISHED",
+    "  TCP    [::]:445               [::]:0                 LISTENING",
+    "  UDP    0.0.0.0:500            *:*")
+$nsCs = @("Aktivní připojení", "", "  Proto  Místní adresa          Cizí adresa            Stav",
+    "  TCP    0.0.0.0:3389           0.0.0.0:0              NASLOUCHÁNÍ",
+    "  TCP    10.0.0.5:50000         203.0.113.10:443           NAVÁZÁNO")
+Check "netstat, English: the listening ports" (((Get-NetstatListenPorts $nsEn) -join ",") -eq "135,445,5939")
+Check "netstat, Czech state column: still found" (((Get-NetstatListenPorts $nsCs) -join ",") -eq "3389")
+$nsNone = Get-NetstatListenPorts @("  TCP    10.0.0.5:1    198.51.100.7:443    ESTABLISHED")
+Check "netstat, TCP lines but none listening: an empty list" ($null -ne $nsNone -and $nsNone.Count -eq 0)
+Check "netstat, nothing readable: null" ($null -eq (Get-NetstatListenPorts @("netstat: command failed", "")))
 
 $sentDir = Join-Path $Work "sentinel"
 New-Item -ItemType Directory -Force -Path $sentDir | Out-Null
@@ -270,6 +287,14 @@ $r = Invoke-Agent $sb @("-SelfCheck")
 Check "self-check without BK_UPDATE_SELFCHECK: exit 2, no JSON" ($r.Code -eq 2 -and $r.Out.Trim() -eq "") "exit $($r.Code) out '$($r.Out)'"
 Check "self-check without BK_UPDATE_SELFCHECK: nothing sent, no log" ((Get-Posts).Count -eq 0 -and -not (Test-Path (Join-Path $sb "agent.log")))
 
+# Two runs in one sandbox: the second has the first's CPU times to compare
+# with. Under pwsh 7 the ids came back as Int64 and never matched (R245).
+$sb = New-Sandbox "topcpu"
+$null = Invoke-Agent $sb @("-DryRun")
+$burn = [System.Diagnostics.Stopwatch]::StartNew(); while ($burn.ElapsedMilliseconds -lt 1500) { $null = [math]::Sqrt(2) }
+$j2 = Get-DryRunJson (Invoke-Agent $sb @("-DryRun")).Out
+Check "top CPU: the second run ranks processes" (@($j2.top_cpu_processes).Count -gt 0) ($j2.top_cpu_processes | ConvertTo-Json -Compress)
+
 # ------------------------------------------------------------ plain report ---
 Reset-MockLogs
 Set-Response 200 $okAnswer
@@ -375,6 +400,16 @@ Check-Untouched "update, sha mismatch" $x.Sb $srcSha
 Reset-MockLogs
 $r = Invoke-Agent $x.Sb
 Check "update, sha mismatch: tried again next run" ((Get-Downloads).Count -eq 1 -and -not (Test-Path (Join-Path $x.Sb "agent.ps1.rejected")))
+
+# -Update forces the check even with AUTO_UPDATE=0 in agent.cfg. It used to
+# be applied before agent.cfg was read, which then switched it off again.
+New-UpdateFile "forced.ps1" "9.9.9" | Out-Null
+Reset-MockLogs
+Set-Response 200 (New-UpdateAnswer "forced.ps1" "9.9.9" ("ab" * 32))
+$s = New-Sandbox "upd-forced" -AutoUpdate "0"
+$r = Invoke-Agent $s @("-Update")
+Check "-Update with AUTO_UPDATE=0 in agent.cfg: the update is checked" ((Get-Downloads).Count -eq 1) "downloads $((Get-Downloads).Count)"
+Check-Untouched "-Update, sha mismatch" $s $srcSha
 
 New-UpdateFile "nosent.ps1" "9.9.9" -NoSentinel | Out-Null
 $x = Invoke-UpdateCase "nosent" (New-UpdateAnswer "nosent.ps1" "9.9.9")

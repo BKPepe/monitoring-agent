@@ -9,7 +9,7 @@ second, parsers reading the right columns.
 | --- | --- | --- |
 | `run_linux_e2e.sh` | `agent.sh` and `agent.py` in Debian (real `/proc`, real `ps`), twice, the second run under load, against a stand-in TeamSpeak ServerQuery on 10011 (`linux/fake_ts3.py`) - and once more with `python3` made unusable, so the bash agent's `nc` transport is exercised too; a first run in cron's bare environment (`env -i PATH=/usr/bin:/bin`, a stub `/usr/sbin/zerotier-cli`) that must measure what an ordinary run measures; `agent.py`'s unit tests (`test_agent_py.py`); and the security cases (`linux/run-security-cases.sh` against `linux/fake_api.py`, asserted by `linux/assert_security.py`): non-numeric and leading-zero timestamps, bad service names and a systemd target, replayed and unstorable nonces, a bad signature, the `--selfcheck` gate, update refusals (sha, missing end line, truncated, failing self-check, older, same, no room) with the agent byte-identical, an update on a host whose disks hang (the self-check must use the warm SMART cache), a good update and the end of its probation, rollback after three refusals and after 30 silent runs, the rolled-back file still not downloaded two days later, the same version republished as other bytes taken, and the list of refused files (last 8, newest last) from `agent.sh`'s own functions | docker, python3 |
 | `cloudflare-agent.test.mjs` (`node --test tests/*.test.mjs`) | the Worker's cron and `/run` handlers against a stubbed `fetch`: the location it posts takes city and country from the colo, never from the trace's `loc` or the `/run` caller; runs before every Worker deploy | node 22+ |
-| `run_openwrt_e2e.sh` | `agent_openwrt.sh` in busybox (ash, busybox awk/sed) with canned `wg`, `mwan3`, `tc`, `uci`, `logread`, `iwinfo`, `hostapd_cli`, `iw`, `smartctl`, `df`, `nft`, `ubus`, `ping`, `openssl` from `openwrt-stubs/bin` and a fake `/sys` + `/proc` from `openwrt-stubs/mkroot.sh`; six payload runs, then the scenario and hardening runs on canned server answers, including the self-update (end line, self-check, direction, swap, probation, rollback, a reboot inside the probation, the refused-file list on the flash: kept over a reboot, no expiry, a new sha of the same version taken, last 8) and the remote-action gates | docker, python3 |
+| `run_openwrt_e2e.sh` | `agent_openwrt.sh` in busybox (ash, busybox awk/sed) with canned `wg`, `mwan3`, `tc`, `uci`, `logread`, `iwinfo`, `hostapd_cli`, `iw`, `smartctl`, `df`, `nft`, `ubus`, `ping` and a logging `sha256sum` from `openwrt-stubs/bin` and a fake `/sys` + `/proc` from `openwrt-stubs/mkroot.sh`; six payload runs, then the scenario and hardening runs on canned server answers, including the self-update (end line, self-check, direction, swap, probation, rollback, a reboot inside the probation, the refused-file list on the flash: kept over a reboot, no expiry, a new sha of the same version taken, last 8) and the remote-action gates | docker, python3 |
 | `run_windows_e2e.sh` | `agent.ps1` in PowerShell 7 (Linux container, `windows/`): parser, UTF-8 BOM, end line, PSScriptAnalyzer's Windows PowerShell 5.1 compatibility rules, unit tests of functions cut out of the agent's own syntax tree, then 40-odd agent runs against `windows/mock_api.ps1` - dry run, `-SelfCheck`, remote-action gates, self-update refusals, swap, probation and rollback | docker |
 | `run_openwrt_real.sh [24.10\|master\|all]` | `agent_openwrt.sh` with a plain `--dry-run`, twice, in the official `openwrt/rootfs` x86_64 images (24.10.8 pinned, master floating) with ubus, procd, logd, netifd, fw4 and dnsmasq up (`openwrt-real/boot.sh`), asserted by `assert_real_payload.py` | docker, python3 |
 | `run_linux_distros.sh [ubuntu\|alpine\|rocky\|all]` | `agent.sh` and `agent.py` with a plain `--dry-run`, twice each, on Ubuntu 24.04, Alpine 3.24 (busybox `ps`/`awk`/`df`) and Rocky 9 (Python 3.9), each with only what the agents need installed (`linux-distros/*/Dockerfile`, base images pinned by digest); the same assertions | docker, python3 |
@@ -172,6 +172,19 @@ with nobody on it.
   hwmon, and `wpath12` one with a second cage (`sfp1`), where nothing says
   which module is the WAN's and every module value is null. The stub logs
   its calls: one `-S` per hourly read, never a second one for the split.
+  `wpath13`, without `ethtool`, zero-pads three of the module's files
+  (049000, -075000, 0350): each is null on its own, and the plain values
+  next to them, a 0 included, are still sent.
+- **The forwarding database every 5 minutes (`wfdb0..6`, C3).** The client
+  counts per port are kept for 300 s, the bridge's own ageing time, under a
+  key of the bridge and every DSA port with its carrier. `wfdb0` fills the
+  cache and `wfdb1` takes it (no `bridge` call, the same counts); `wfdb2`
+  pulls both gigabit cables (`BK_STUB_UBUS_DEV=lan1only`), so a carrier in
+  the key changed and the bridge is asked again; `wfdb3..5` plant `wfdb0`'s
+  cache 301 s old, under another key and with a damaged count line, and
+  each asks again; `wfdb6` has the dump fail (`BK_STUB_FDB=fail`): every
+  count and the total are null, not 0, and no cache is written. The payload
+  runs ask once: r1 fills the cache and the runs after it read it.
 - **The gap runs `wfw1..3`, `wdns1`/`wdns3`, `wrun1..7`.** What "the firewall
   is up" is read from: the `nft` stub serves three rulesets - fw4 (every other
   run), `BK_STUB_NFT=foreign` (mwan3's table and nothing else) and
@@ -210,7 +223,14 @@ with nobody on it.
   folds 25,000 queued skips while 200 more are appended and checks that
   every line is counted exactly once; `wskip2` saturates the counters at
   100,000. `wlp1..3` show the debug copy kept after a failed POST,
-  removed after an accepted one and kept by `last-payload.on`. `wdl0..2`
+  removed after an accepted one and kept by `last-payload.on`. `wrej1..6`
+  (E3) answer the report with a refusal: after a 400 a heartbeat of a fixed
+  shape goes out instead of silence (the seam writes it next to the canned
+  answer) - key, type, version, uptime, the code, the payload's length, no
+  metric - and the next report still counts the refused minute; a 413 sends
+  one without the member scan, 401, 500 and 000 send none, and a member that
+  is no JSON (`sqm_enabled` from a planted WAN path cache) is named, by name
+  only. `wdl0..2`
   reach the POST 0, 40 and 50 s late (`BK_STUB_UPTIME_ADD` on the `logread`
   stub) and read the POST limit and the skipped service checks from the log.
   `wsc1` plants `proc/net/tcp`, `tcp6`, `udp` and `udp6` with one listening
@@ -224,6 +244,29 @@ with nobody on it.
   two filesystems while a poller watches the target, and with a full flash
   (`BK_STUB_DF_AVAIL` on the `df` stub) and a `.new` left by an interrupted
   swap.
+- **Bounded calls (`wbnd*`, `wbndl`, C1).** A tool that waits in the kernel
+  must not hold the run. `df` stands in for every bounded tool: `wbnd1`
+  hangs the first `df` (`BK_STUB_DF_HOLD`), which is killed after 5 s while
+  the run goes on (`timeout:df_root`); `wbnd2` skips that tag once and
+  `wbnd3` asks again. `wbnd4/5` plant a live PID and its start time in
+  `bnd.skip`: the tag is skipped while that process lives (`stuck:df_fs`)
+  and asked again once it is gone. `wbnd6/7` leave a process outside the
+  tool's tree on the FIFO (`BK_STUB_DF_ESCAPE`): abandoned at once, and the
+  later calls of the run get 1 s. `wbnd8` hangs `btrfs`, `nft`, `wg`, `top`
+  and `logread` at once (`BK_STUB_HANG` on the stubs, a PATH of hanging
+  `top` and `btrfs`): each is killed at its bound and what it would have
+  told is null, not empty, and the WAN path is not cached; `wbnd9` skips
+  all five once without calling them, and `wbnd10` asks them again, leaving
+  the top snapshot and the log ring as empty files. `wbndl` runs
+  `bk_bounded` itself, lifted
+  from the agent, through what a full run cannot make happen on cue: a child
+  that exits just before each of 60 calls (busybox fails the FIFO's open
+  with EINTR in a quarter to a third of them, and each call must still be
+  bounded and answered), a child that exits 3 s into a 5 s bound (busybox
+  restarts `read -t`, and the call still ends within a slice), a bound cut
+  short by a stuck call or by the run's deadline (`budget:`, no skip), and
+  the read-write fallback, forced. A watchdog ends it if a call is not
+  bounded after all.
 - **Cost and budget (`wbud0..6`, W1-7).** `wbud1` and `wbud2` are warm runs
   under busybox `time`: their forks are the PID namespace's last-PID delta,
   their CPU and largest process come from `wait4()`. `wbud2` must report
@@ -264,7 +307,8 @@ with nobody on it.
   `token` refuses a GET without the session `/api/webserver/SesTokInfo`
   hands out (125002) and one it never handed out (125003); `login` refuses
   everything with 100003; `noplmn` refuses only `current-plmn`; `cut` breaks
-  off status, pin and operator before `</response>`; `dead` answers nothing.
+  off status, pin and operator before `</response>`; `dead` answers nothing;
+  `badnum` garbles every number it can (see below).
   Each run files its modem calls between `# TAG` and `# end` in
   `hilink_calls.log`, a call that carried the session with `tok ` in front.
   `wlte1` sets `LTE_API=off` (not one call, the link still reported),
@@ -273,6 +317,28 @@ with nobody on it.
   one session a run and cache nothing; `wnoplmn1..2` do not cache an error
   as the operator, `wcut1..2` no answer cut short. No file the runs leave
   may hold the stub's session or token.
+- **The cfg's integers (`wcfg1..5`, `wcfgu`).** ash reads a leading 0 as
+  octal, so `HEAVY_OP_INTERVAL_HOURS` 08, 024 and 0 must give 8, 24 and 1 h
+  in valid JSON; with 0, `wcfg4` must not ask the modem for the operator
+  again. `wcfg5` sets SMART 090/010 in the cfg and 20 digits in the
+  environment: the run must not end, and the interval is 168 h. Each run is
+  `|| true`, so an abort fails its own checks, not the harness. `wcfgu` runs
+  `bk_cfg_uint`, taken from the agent, on this image's busybox ash.
+- **A value that is no JSON number (`wnum1`, `wjnum`).** One member the
+  server's json_decode refuses voids the whole minute report. In `wnum1` the
+  modem (`badnum`) prints two RSRP values in one tag, 1.2.3, 007, a hex PCI,
+  a cell id ending in a dot and codes with a leading zero: each of them must
+  be null, the RSSI bound `&gt;=-51dBm` keeps its -51, and the payload must
+  load with a json as strict as the server's. `wjnum` runs `bk_uint`,
+  `bk_jnum` and `bk_xml_num`, taken from the agent, on this image's busybox
+  ash. The canonical runs pin RSSI, PCI and cell id as the modem printed them.
+- **The token file of `--register` (`wreg1`).** A copy of the agent, since
+  `--register` writes its cfg next to itself, registers through a `wget`
+  put in front of the stubs. It files the `--post-file=` it was handed: a
+  name mktemp made (`/tmp/status-agent-register.` and 6 random characters,
+  which are not the agent's PID: the wget files its `$PPID` as well),
+  `-rw-------`, the token in the body and not in argv. Nothing of it may be
+  left in `/tmp` afterwards, and the copy's cfg holds the key, 0600.
 - **Syslog (`bin/logger`).** Every call lands in `logger.log` as
   `TAG: MESSAGE`, filed by `# TAG` lines like the modem calls. `wst1..3`
   (the modem answers, goes silent, answers again) are exactly two lines and
@@ -302,8 +368,10 @@ answer, and a dry run stops before the POST, so the agent has one test seam:
 with `--dry-run` AND `STATUS_TEST_RESPONSE=<file>` (line 1 = HTTP code, the
 rest = body) it prints the payload and then runs its normal after-the-answer
 path on that file. Nothing is ever POSTed: action results go to
-`<file>.results`. The `openssl` stub answers the HMAC with the digest the
-harness chose (`BK_STUB_HMAC`) and logs what it was asked to sign; the action
+`<file>.results`. The agent verifies the HMAC with busybox `sha256sum` and
+`hexdump`; the harness signs each answer with the agent's own function, whose
+vectors (`openwrt-stubs/hmac_vectors.txt`) are checked against Python's
+`hmac`, and the `sha256sum` stub logs each call; the action
 targets (`/sbin/ifdown`, `/sbin/reboot`, `/etc/init.d/dnsmasq`, ...) are
 copies of `openwrt-stubs/action-target.sh` that only log the call. Without
 `--dry-run` the variable is ignored; one assertion greps the agent for that.

@@ -109,6 +109,96 @@ class Rules(AgentTestCase):
         self.assertFalse(ok('["python","0.1.4"]\n', "0.1.4"))
 
 
+class StateDirFallback(unittest.TestCase):
+    # R191: without write access beside the script, only STATE_DIR moved to
+    # /tmp; the log and the network, disk I/O and fork counters stayed.
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root writes anywhere')
+    def test_everything_moves_to_tmp(self):
+        d = tempfile.mkdtemp(prefix="bk-agent-ro.")
+        self.addCleanup(shutil.rmtree, d, True)
+        shutil.copy(AGENT_SRC, os.path.join(d, "agent.py"))
+        os.chmod(d, 0o555)
+        self.addCleanup(os.chmod, d, 0o755)
+        spec = importlib.util.spec_from_file_location("bk_agent_ro_" + uuid.uuid4().hex, os.path.join(d, "agent.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for path in (mod.LOG_FILE, mod.NET_STATE_FILE, mod.DISKIO_STATE_FILE, mod.FORKRATE_STATE_FILE):
+            self.assertTrue(path.startswith('/tmp/'), path)
+        self.assertTrue(mod.STATE_DIR_FALLBACK)
+
+
+class CpuTimes(AgentTestCase):
+    # R196: the total is the eight time fields, steal included; guest and
+    # guest_nice are already inside user and nice and were counted twice.
+    def test_guest_is_not_counted_twice(self):
+        idle, steal, iowait, total = self.agent.cpu_times("cpu  200 0 0 1000 0 0 0 50 100 0")
+        self.assertEqual((idle, steal, iowait, total), (1000.0, 50.0, 0.0, 1250.0))
+
+
+class NetworkBytes(AgentTestCase):
+    # R195: tunnels carried the same bytes over the physical interface.
+    def test_tunnels_are_not_counted_twice(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'linux', 'fixtures', 'net_dev_tunnels')
+        self.assertEqual(self.agent.get_network_bytes(path), (1000000, 2000000, 10))
+
+
+class CloudProvider(AgentTestCase):
+    # R77: a guess from DMI was shown as a fact - every Hyper-V machine read
+    # "Azure". Only a marker no other host carries names a provider.
+    def provider(self, vendor="", product="", bios="", asset_tag=""):
+        return self.agent.cloud_provider_from_dmi(vendor, product, bios, asset_tag)
+
+    def test_azure_only_with_its_asset_tag(self):
+        self.assertEqual(self.provider("Microsoft Corporation", "Virtual Machine", "Microsoft Corporation",
+                                       "7783-7084-3265-9085-8269-3286-77"), "Azure")
+        self.assertIsNone(self.provider("Microsoft Corporation", "Virtual Machine", "Microsoft Corporation", ""))
+
+    def test_named_vendors(self):
+        self.assertEqual(self.provider("Amazon EC2", "m5.large", "Amazon EC2"), "AWS")
+        self.assertEqual(self.provider("Google", "Google Compute Engine", "Google"), "Google Cloud")
+        self.assertEqual(self.provider("DigitalOcean", "Droplet", "DigitalOcean"), "DigitalOcean")
+        self.assertEqual(self.provider("Hetzner", "vServer", "Hetzner"), "Hetzner")
+
+    def test_a_plain_hypervisor_is_no_provider(self):
+        self.assertIsNone(self.provider("Xen", "HVM domU", "Xen"))
+        self.assertIsNone(self.provider("QEMU", "Standard PC (Q35 + ICH9, 2009)", "SeaBIOS"))
+
+
+class SmartProbe(AgentTestCase):
+    def probe(self, drives, answers):
+        """_probe_smart_status() over fake drives; answers maps a drive to its
+        smartctl stdout and exit code, or to an exception to raise."""
+        def run(cmd, **kw):
+            a = answers[cmd[-1].rsplit('/', 1)[-1]]
+            if isinstance(a, BaseException):
+                raise a
+            return types.SimpleNamespace(stdout=a[0], returncode=a[1])
+        listdir = self.agent.os.listdir
+        exists = self.agent.os.path.exists
+        with unittest.mock.patch.object(self.agent.os, 'listdir',
+                                        lambda p: drives if p == '/sys/class/block' else listdir(p)), \
+             unittest.mock.patch.object(self.agent.os.path, 'exists',
+                                        lambda p: p.startswith('/sys/class/block/') or exists(p)), \
+             unittest.mock.patch.object(self.agent.subprocess, 'run', run):
+            return self.agent._probe_smart_status()
+
+    def test_no_disk_is_no_verdict_and_is_asked_again(self):
+        # R45: "OK" about no disk at all was drawn green, and kept for a day.
+        self.assertEqual(self.probe([], {}), ("N/A (Nebyly detekovány fyzické disky)", False))
+
+    def test_a_timeout_does_not_stop_the_other_disks(self):
+        # R194: the first drive that timed out ended the check as N/A, and a
+        # failing drive after it was never asked.
+        slow = self.agent.subprocess.TimeoutExpired('smartctl', 20)
+        result, final = self.probe(['sda', 'sdb'], {'sda': slow, 'sdb': ('SMART overall-health: FAILED!', 8)})
+        self.assertEqual((result, final), ("WARNING (Disk /dev/sdb selhal v SMART)", False))
+        result, final = self.probe(['sda', 'sdb'], {'sda': slow, 'sdb': ('SMART overall-health: PASSED', 0)})
+        self.assertEqual((result, final), ("N/A (SMART neodpověděl pro /dev/sda)", False))
+
+    def test_a_healthy_set_is_final(self):
+        self.assertEqual(self.probe(['sda'], {'sda': ('SMART overall-health: PASSED', 0)}), ("OK", True))
+
+
 class NonceGate(AgentTestCase):
     def gate(self, nonce="abc123", act_type="restart_service", svc="nginx", now=None):
         return self.agent._action_gate(act_type, nonce, svc, int(time.time()) if now is None else now)

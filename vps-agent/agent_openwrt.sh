@@ -111,22 +111,40 @@ if [ -f "$ScriptPath/agent_openwrt.cfg" ]; then
     done < "$ScriptPath/agent_openwrt.cfg"
 fi
 
-# A non-numeric value from agent.cfg used to abort the shell right here, before
-# the first log line.
-case "$HEAVY_OP_INTERVAL_HOURS" in ''|*[!0-9]*) HEAVY_OP_INTERVAL_HOURS=24 ;; esac
+# bk_cfg_uint VALUE DEFAULT MIN MAX: one integer from the cfg or the
+# environment, as plain decimal and within MIN-MAX, in $_t. Builtins only.
+# A value that is not all digits is DEFAULT: it used to abort the shell right
+# here, before the first log line. Leading zeros go, because ash reads a
+# leading 0 as octal: 08 or 09 ended every run in the $(( )) below just the
+# same, 024 was 20 h, and 024 as a bare JSON number made the server refuse
+# every report. More than 9 digits is MAX without a test: a number past 64
+# bits would overflow `[` and $(( )).
+bk_cfg_uint() {
+    _t=$1
+    case "$_t" in ''|*[!0-9]*) _t=$2; return 0 ;; esac
+    _t=${_t#"${_t%%[!0]*}"}
+    if [ -z "$_t" ]; then _t=0
+    elif [ "${#_t}" -gt 9 ]; then _t=$4; return 0
+    fi
+    if [ "$_t" -gt "$4" ]; then _t=$4
+    elif [ "$_t" -lt "$3" ]; then _t=$3
+    fi
+}
+
+# 1-168 h. 0 used to mean every minute: opkg, the operator GET to the modem,
+# the Wi-Fi card queries and the service discovery on every run.
+bk_cfg_uint "$HEAVY_OP_INTERVAL_HOURS" 24 1 168; HEAVY_OP_INTERVAL_HOURS=$_t
 HEAVY_OP_INTERVAL_SEC=$(( HEAVY_OP_INTERVAL_HOURS * 3600 ))
 
 # How often a disk may be woken for a SMART reading, and how long one smartctl
 # may run before the watchdog kills it. The interval has a floor of an hour:
-# a spin-up every minute would wear out the very disk the reading watches. The
-# timeout is clamped 10-180 s, because busybox has no `timeout` applet and the
-# watchdog below is what stands between a hung USB bridge and a stuck agent.
-case "$SMART_INTERVAL_MINUTES" in ''|*[!0-9]*) SMART_INTERVAL_MINUTES=60 ;; esac
-[ "$SMART_INTERVAL_MINUTES" -lt 60 ] && SMART_INTERVAL_MINUTES=60
+# a spin-up every minute would wear out the very disk the reading watches. Its
+# ceiling is a week. The timeout is clamped 10-180 s, because busybox has no
+# `timeout` applet and the watchdog below is what stands between a hung USB
+# bridge and a stuck agent.
+bk_cfg_uint "$SMART_INTERVAL_MINUTES" 60 60 10080; SMART_INTERVAL_MINUTES=$_t
 SMART_INTERVAL_SEC=$(( SMART_INTERVAL_MINUTES * 60 ))
-case "$SMART_TIMEOUT_SEC" in ''|*[!0-9]*) SMART_TIMEOUT_SEC=60 ;; esac
-[ "$SMART_TIMEOUT_SEC" -lt 10 ] && SMART_TIMEOUT_SEC=10
-[ "$SMART_TIMEOUT_SEC" -gt 180 ] && SMART_TIMEOUT_SEC=180
+bk_cfg_uint "$SMART_TIMEOUT_SEC" 60 10 180; SMART_TIMEOUT_SEC=$_t
 
 # LTE_API=off: not one request to the LTE modem's web API (HiLink, below);
 # what netifd and /proc/net/dev say about the link is still reported. Only
@@ -160,8 +178,17 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     # on exactly the routers this script is for. Values are escaped into the
     # body, not eval'ed into a command line, and the body goes through a file
     # only root can read: as an argument it would put the token back in `ps`.
+    # mktemp makes that file new (O_EXCL), 0600 and under a name nobody can
+    # guess. The old .$$ name was opened with a plain `>`: a file another user
+    # had made under a guessed PID kept its owner and mode, and that user read
+    # the token. Without mktemp registration stops, never falls back to a
+    # name that can be predicted.
     bk_reg_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    REG_FILE="/tmp/status-agent-register.$$"
+    REG_FILE=$(mktemp /tmp/status-agent-register.XXXXXX 2>/dev/null) || REG_FILE=""
+    case "$REG_FILE" in
+        /tmp/status-agent-register.?*) ;;
+        *) echo "CHYBA: Docasny soubor pro registraci nejde bezpecne vytvorit (mktemp)."; exit 1 ;;
+    esac
     ( umask 077; printf '{"action":"register","token":"%s","hostname":"%s","agent_type":"openwrt"}' \
         "$(bk_reg_esc "$REG_TOKEN")" "$(bk_reg_esc "$HOSTNAME_VAL")" > "$REG_FILE" )
     if command -v curl >/dev/null 2>&1; then
@@ -179,9 +206,22 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     NEW_KEY=$(echo "$RESP" | sed -n 's/.*"agent_key":"\([^"]*\)".*/\1/p')
     if [ -n "$NEW_KEY" ]; then
         # 0600: the key signs every report and unlocks the remote actions.
-        ( umask 077
-          printf 'API_URL="%s"\nAGENT_KEY="%s"\n' "$API_URL" "$NEW_KEY" > "$ScriptPath/agent_openwrt.cfg" )
-        chmod 600 "$ScriptPath/agent_openwrt.cfg" 2>/dev/null
+        # Only API_URL and AGENT_KEY are the registration's; every other
+        # line is the owner's and stays (R188). The file used to be cut to
+        # those two, so registering again switched LOG_LINES_ENABLED=0 and
+        # LTE_API=off back on and dropped the action list.
+        _reg_cfg="$ScriptPath/agent_openwrt.cfg"
+        (
+            umask 077
+            if [ -f "$_reg_cfg" ]; then
+                grep -v -E '^[[:space:]]*(API_URL|AGENT_KEY)[[:space:]]*=' "$_reg_cfg" || true
+            fi
+            printf 'API_URL="%s"\nAGENT_KEY="%s"\n' "$API_URL" "$NEW_KEY"
+        ) > "$_reg_cfg.new.$$" && chmod 600 "$_reg_cfg.new.$$" && mv -f "$_reg_cfg.new.$$" "$_reg_cfg" || {
+            rm -f "$_reg_cfg.new.$$"
+            echo "CHYBA: nastaveni se nepodarilo ulozit do $_reg_cfg"
+            exit 1
+        }
         echo "OK: Router zaregistrovan, klic ulozen do $ScriptPath/agent_openwrt.cfg (jen pro roota)."
         # sysupgrade.conf needs absolute paths; "./" would name nothing.
         _reg_dir=$(cd "$ScriptPath" 2>/dev/null && pwd) || _reg_dir=$ScriptPath
@@ -195,7 +235,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.13"
+AGENT_VERSION="0.1.15"
 LOG_FILE="/tmp/status-agent-openwrt.log"
 NET_STATE_FILE="/tmp/status-agent-openwrt-net.state"
 
@@ -225,6 +265,7 @@ for arg in "$@"; do
             echo "Konfigurace:"
             echo "  Cte nastaveni ze souboru agent_openwrt.cfg nebo z promendych prostredi:"
             echo "  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS"
+            echo "  HEAVY_OP_INTERVAL_HOURS 1-168 (vychozi 24), SMART_INTERVAL_MINUTES 60-10080, SMART_TIMEOUT_SEC 10-180"
             echo "  LOG_LINES_ENABLED=0 v agent_openwrt.cfg: radky chyb z logu neopusti router, posila se jen jejich pocet"
             echo "  LTE_API=off v agent_openwrt.cfg: zadny dotaz na webove API LTE modemu (HiLink); stav linky hlasi dal netifd"
             echo ""
@@ -333,6 +374,35 @@ bk_uptime_cs() {
 bk_uptime_cs
 BK_RUN_START_CS="$_up_cs"
 
+# WW-04: the run has a deadline. cron starts the next run 60 s after this one
+# started, and a run still holding the lock then costs that minute its report
+# ("l"). The POST used to wait up to 20 s whatever the clock said, so a slow
+# run plus a stalled server went over. Its limit now comes from the time left
+# until 58 s after the start (the uptime clock of agent_run_ms), minus 5 s
+# for the name lookup, which uclient-fetch's -T does not bound (5.0-5.5 s
+# measured). Never more than the 20 s it always had, never less than 5 s: a
+# run that is already late still gets a real chance to deliver. The
+# follow-ups after the report (action results, service checks, the update)
+# use what is left, and those that can wait for the next minute are skipped
+# below 12 s. No clock (no uptime to read): the fixed limits, as before.
+BK_RUN_DEADLINE_S=58
+bk_time_left() { # -> _left: whole seconds until the deadline, or empty
+    _left=""
+    bk_uptime_cs
+    if [ -n "$_up_cs" ] && [ -n "$BK_RUN_START_CS" ] && [ "$_up_cs" -ge "$BK_RUN_START_CS" ] 2>/dev/null; then
+        _left=$(( BK_RUN_DEADLINE_S - (_up_cs - BK_RUN_START_CS) / 100 ))
+    fi
+    return 0
+}
+bk_limit() { # LOW HIGH RESERVE -> _lim: _left minus RESERVE, clamped; HIGH without a clock
+    _lim=$2
+    [ -n "$_left" ] || return 0
+    _lim=$((_left - $3))
+    [ "$_lim" -gt "$2" ] && _lim=$2
+    [ "$_lim" -lt "$1" ] && _lim=$1
+    return 0
+}
+
 # Automatické vyčištění starých logů z flash paměti (/root) pro prevenci opotřebení disku
 for old_log in "$ScriptPath/agent_openwrt.log" "$ScriptPath/agent.log" /root/agent_openwrt.log /root/agent.log /root/status-agent-openwrt.log; do
     if [ -f "$old_log" ] && [ "$old_log" != "$LOG_FILE" ]; then
@@ -386,8 +456,9 @@ if [ "$_sl" != "$AGENT_VERSION" ]; then
           /tmp/status-agent-openwrt-private/hilink-plmn.cache 2>/dev/null || true
     # Everything a parser of this version may read back from an older one:
     # Wi-Fi survey counters and card facts, the disk list and the SMART
-    # readings, the WAN path, the rate states and the modem's web session
-    # (hilink.session). NOT on the list, on purpose:
+    # readings, the WAN path, the rate states, the modem's web session
+    # (hilink.session) and the bridge's client counts (fdb.cache). NOT on
+    # the list, on purpose:
     # probe.count, probe.attempts, pending.state, probe-out/ and skipped -
     # spend the owner consented to and results not sent yet are no cache.
     # run.cpu goes too: the last run of the old version (the one that just
@@ -400,7 +471,7 @@ if [ "$_sl" != "$AGENT_VERSION" ]; then
         rm -f "$_bk_pd/wifi-survey.state" "$_bk_pd"/wifi-caps.* \
               "$_bk_pd/disks.static" "$_bk_pd/smart.cache" "$_bk_pd/smart.spawn" \
               "$_bk_pd/wan-path.cache" "$_bk_pd"/cores.* "$_bk_pd/wan-rate.state" \
-              "$_bk_pd/run.cpu" "$_bk_pd/hilink.session" 2>/dev/null || true
+              "$_bk_pd/run.cpu" "$_bk_pd/hilink.session" "$_bk_pd/fdb.cache" 2>/dev/null || true
     done
     # 0.1.6 remembered only the newest speedtest file here and so never sent
     # the older ones; without the file the first run offers them all again.
@@ -439,6 +510,29 @@ bk_js() {
 # else the escaped value in quotes.
 bk_jv() {
     if [ -z "$1" ] || [ "$1" = "null" ]; then _jr=null; else bk_js "$1"; _jr="\"$_jr\""; fi
+}
+# 0 when $1 is a plain unsigned decimal that $(( )), `[` and the server's
+# json_decode all read as written: digits only (no sign, blank or newline),
+# no leading zero (ash reads 010 as octal 8 and ends the run on 08, and JSON
+# forbids it), at most 18 digits (ash wraps past 2^63, `[` refuses).
+bk_uint() {
+    case "$1" in
+        0) return 0 ;;
+        ''|0*|*[!0-9]*|???????????????????*) return 1 ;;
+    esac
+    return 0
+}
+# 0 when $1 is a number in JSON's own grammar, -?(0|[1-9][0-9]*)(\.[0-9]+)?,
+# without the exponent nothing here prints: bk_uint with a sign and a
+# fraction. The old test let 007, 1., .5 and 1.2.3 through, and any one of
+# them made the server refuse the whole minute report. Builtins only.
+bk_jnum() {
+    _jn=${1#-}; _ji=${_jn%%.*}
+    bk_uint "$_ji" || return 1
+    [ "$_ji" = "$_jn" ] && return 0
+    _jn=${_jn#"$_ji".}
+    case "$_jn" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
 }
 
 json_str() {
@@ -1044,6 +1138,224 @@ echo "$$" > "$BK_LOCK_DIR/pid" 2>/dev/null
 bk_proc_start "$$"
 [ -n "$BK_RUN_START_CS" ] && [ -n "$_ps_start" ] && printf '%s %s\n' "$BK_RUN_START_CS" "$_ps_start" > "$BK_LOCK_DIR/info" 2>/dev/null
 
+# --- Bounded calls (C1, 0.1.15) ---------------------------------------------
+#
+# A tool that waits in the kernel - df on a dead USB disk, nft on the nfnl
+# mutex, iw on a wedged radio - used to hold the run, then the lock, and
+# after 300 s the takeover; one the kernel would not let go of even after
+# SIGKILL kept every later run at the lock and the router went silent.
+# bk_bounded runs such a tool with its output in a file and waits at most
+# SECS for it. busybox has no usable timed wait: its `timeout` only sends a
+# signal and cannot end a wait on a process in D state, and OpenWrt's ash
+# has neither fractional sleep nor read -t on a pipe of a $(...). What it
+# has is `read -t` on a FIFO: the tool gets the FIFO's write end as fd 3,
+# so the read ends with EOF the moment the tool and everything it started
+# are gone - no added latency, no added fork - or after SECS. The uptime
+# clock, not read's status (1 in 1.36, 142 in 1.38), says which.
+# A child of the agent that exits meanwhile (a logger killed a moment
+# before, a tool abandoned earlier that the kernel let go) trips ash twice:
+# read -t starts its time over on every SIGCHLD - 4 s became 6 s with a
+# child gone after 2 - so the wait goes in 1 s slices against the clock;
+# and the open of the FIFO, which waits for the tool's own open, fails with
+# EINTR and ash skips the block it guards - with a child gone just before,
+# in a quarter to a third of the calls on busybox 1.36 - so it is tried
+# again.
+#
+# Out of time: the tool's tree is killed (SIGKILL) and given 2 s. Gone then,
+# it was a timeout: the output is dropped whole, the next run skips the tag
+# once ("skipped"), and the run goes on. A bound the run had cut short
+# (after a stuck call, or late before its POST, see bk_bounded) says
+# nothing about the tool: that is "budget", and nothing is skipped. Still
+# there, the kernel holds it: it is abandoned, never waited for, and its
+# tag is skipped for as long as that process lives ("stuck"), named in
+# syslog with its wchan. The FIFO it still holds is replaced. Every outcome
+# is a collect_errors token kind:tag[:name] in the report, which the server
+# shows as a collection issue. Without a FIFO (no mkfifo) the call runs as
+# before, unbounded. The FIFO is made by the first bounded call and removed
+# by the EXIT trap.
+BK_BND_FIFO="$BK_PRIVATE_DIR/bnd.fifo"
+# One line per tag: "tag" = skip once; "tag pid start" = skip while it lives.
+BK_BND_SKIP="$BK_PRIVATE_DIR/bnd.skip"
+# Scratch for the small answers (df); truncated after every read.
+BK_BND_OUT="$BK_PRIVATE_DIR/bnd.out"
+# df -PT's body, read by the filesystem list and the disk collector.
+BK_DF_OUT="$BK_PRIVATE_DIR/df.out"
+# Seconds no bounded call may eat into before the run's deadline: the POST.
+BK_BND_RESERVE_S=10
+bk_bnd_fifo=""; bk_bnd_skip=""; bk_bnd_stuck=""; bk_bnd_errs=""
+bk_alive() { # PID [START] -> 0 while that process lives (a zombie does not)
+    bk_proc_start "$1"
+    case "$_ps_state" in ''|Z) return 1 ;; esac
+    [ -z "$2" ] || [ "$2" = "$_ps_start" ]
+}
+bk_bnd_note() { # KIND TAG -> one collect_errors token, once
+    case " $bk_bnd_errs " in *" $1:$2 "*) return 0 ;; esac
+    bk_bnd_errs="$bk_bnd_errs $1:$2"
+}
+# The skip list, read once per run: a skip-once tag is consumed here, a
+# stuck one stays while its process lives (pid AND start time, so a reused
+# PID does not count) and is named every run.
+bk_bnd_load() {
+    bk_bnd_skip=" "
+    [ -f "$BK_BND_SKIP" ] || return 0
+    _bs_keep=""
+    while read -r _bs_tag _bs_pid _bs_start _bs_x; do
+        case "$_bs_tag" in ''|*[!A-Za-z0-9:._-]*) continue ;; esac
+        case "$_bs_pid$_bs_start" in *[!0-9]*) continue ;; esac
+        if [ -n "$_bs_pid" ]; then
+            if bk_alive "$_bs_pid" "$_bs_start"; then
+                _bs_keep="$_bs_keep$_bs_tag $_bs_pid $_bs_start$BK_NL"
+                bk_bnd_skip="$bk_bnd_skip$_bs_tag=stuck "
+                bk_bnd_note stuck "$_bs_tag"
+            else
+                bk_syslog "Prikaz $_bs_tag (PID $_bs_pid) uz skoncil, behy ho zase spousti."
+            fi
+        else
+            bk_bnd_skip="$bk_bnd_skip$_bs_tag=skipped "
+            bk_bnd_note skipped "$_bs_tag"
+        fi
+    done < "$BK_BND_SKIP" 2>/dev/null
+    printf '%s' "$_bs_keep" > "$BK_BND_SKIP" 2>/dev/null
+}
+# The real uptime in centiseconds, for the waits below. Not through $BK_PROC:
+# under the dry-run seam that is a planted file whose clock stands still.
+bk_bnd_cs() {
+    _bc=""
+    read -r _bc_raw _ < /proc/uptime 2>/dev/null || return 0
+    case "$_bc_raw" in *.[0-9][0-9]) _bc=${_bc_raw%.*}${_bc_raw#*.} ;; esac
+    case "$_bc" in *[!0-9]*) _bc="" ;; esac
+}
+# The wait, inside the FIFO's read end; bk_bounded's variables throughout.
+bk_bnd_wait() {
+    if [ -n "$_bb_t0" ]; then
+        # 1 s slices: a SIGCHLD restarts only the slice it hits. One that
+        # ends early ended on EOF or on a line the tool wrote to fd 3.
+        while :; do
+            _bb_ts=$_bc
+            # read -t is busybox ash's, not POSIX sh's; this script runs only
+            # under ash, and the timed read on the FIFO is the bound itself.
+            # shellcheck disable=SC3045
+            read -t 1 _bb_x
+            bk_bnd_cs
+            [ -n "$_bc" ] || break
+            [ $((_bc - _bb_t0)) -lt $((_bb_s * 100)) ] || break
+            [ $((_bc - _bb_ts)) -ge 90 ] || break
+            bk_alive "$_bb_pid" || break
+        done
+    else
+        # No clock to slice by: one read, the whole bound.
+        # shellcheck disable=SC3045
+        read -t "$_bb_s" _bb_x
+    fi
+    # The pipe end closes in do_exit() a moment before the process
+    # becomes a zombie: look again a few times before sleeping on it.
+    _bb_i=0
+    while [ "$_bb_i" -lt 20 ] && bk_alive "$_bb_pid"; do _bb_i=$((_bb_i + 1)); done
+    if bk_alive "$_bb_pid"; then
+        bk_bnd_cs
+        while [ -n "$_bc" ] && [ -n "$_bb_t0" ] && [ $(( (_bc - _bb_t0) / 100 )) -lt "$_bb_s" ] && bk_alive "$_bb_pid"; do
+            sleep 1; bk_bnd_cs
+        done
+    fi
+    bk_alive "$_bb_pid" || return 0
+    _bb_rc=124
+    bk_lock_tree "$_bb_pid"
+    for _bb_p in $_kt_list; do kill -9 "$_bb_p" 2>/dev/null; done
+    bk_bnd_cs; _bb_t1=$_bc
+    # A read-write open (the fourth try) holds a write end itself: no EOF
+    # to wait for, and nothing to learn from its absence.
+    # shellcheck disable=SC3045
+    [ "$_bb_try" -le 3 ] && read -t 2 _bb_x
+    bk_bnd_cs
+    # The same race as above, after the kill: the FIFO's EOF comes a
+    # moment before the killed process turns into a zombie. A process
+    # still there after 20 looks and one more second is a survivor.
+    for _bb_p in $_kt_list; do
+        _bb_i=0
+        while [ "$_bb_i" -lt 20 ] && bk_alive "$_bb_p"; do _bb_i=$((_bb_i + 1)); done
+        bk_alive "$_bb_p" && { sleep 1; bk_alive "$_bb_p"; } && { _bb_sv=$_bb_p; _bb_svs=$_ps_start; break; }
+    done
+    [ "$_bb_try" -le 3 ] && [ -n "$_bc" ] && [ -n "$_bb_t1" ] && [ $((_bc - _bb_t1)) -ge 150 ] && _bb_late=1
+    return 0
+}
+bk_bounded() { # SECS TAG OUT CMD [ARG...] -> _bb_rc (124 out of time, 125 not run), _bb_pid
+    _bb_s=$1; _bb_tag=$2; _bb_out=$3; shift 3
+    _bb_rc=125; _bb_pid=""; : > "$_bb_out"
+    [ -n "$bk_bnd_skip" ] || bk_bnd_load
+    case "$bk_bnd_skip" in *" $_bb_tag="*) return 0 ;; esac
+    _bb_full=$_bb_s
+    # After one abandoned call the kernel is in trouble: everything after it
+    # gets a second, so the run still reaches its POST.
+    [ -n "$bk_bnd_stuck" ] && _bb_s=1
+    # A late run still makes every call - they take milliseconds when the
+    # kernel answers - but none may wait past the run's deadline minus the
+    # POST's reserve; one second is the floor (read -t takes whole seconds).
+    bk_time_left
+    if [ -n "$_left" ] && [ $((_left - BK_BND_RESERVE_S)) -lt "$_bb_s" ]; then
+        _bb_s=$((_left - BK_BND_RESERVE_S))
+        [ "$_bb_s" -ge 1 ] || _bb_s=1
+    fi
+    if [ -z "$bk_bnd_fifo" ]; then
+        bk_bnd_fifo=0
+        if [ ! -p "$BK_BND_FIFO" ]; then
+            [ -e "$BK_BND_FIFO" ] && rm -f "$BK_BND_FIFO"
+            mkfifo "$BK_BND_FIFO" 2>/dev/null || mknod "$BK_BND_FIFO" p 2>/dev/null
+        fi
+        [ -p "$BK_BND_FIFO" ] && bk_bnd_fifo=1
+    fi
+    if [ "$bk_bnd_fifo" != 1 ]; then
+        "$@" > "$_bb_out" 2>/dev/null < /dev/null; _bb_rc=$?
+        return 0
+    fi
+    bk_bnd_cs; _bb_t0=$_bc
+    "$@" 3> "$BK_BND_FIFO" > "$_bb_out" 2>/dev/null < /dev/null &
+    _bb_pid=$!
+    _bb_sv=""; _bb_late=""; _bb_in=""; _bb_try=0
+    # This open waits for the tool's own open of the FIFO. A child that
+    # exits meanwhile makes it fail with EINTR, ash skips the block, and the
+    # wait below would have no bound - so try again, the tool is waiting
+    # for it. 2>/dev/null BEFORE the `<` keeps ash's "can't open" quiet.
+    # The fourth try opens read-write, which never waits: no EOF then, and
+    # each slice looks at the tool instead.
+    while [ -z "$_bb_in" ]; do
+        _bb_try=$((_bb_try + 1))
+        if [ "$_bb_try" -le 3 ]; then
+            { _bb_in=1; bk_bnd_wait; } 2>/dev/null < "$BK_BND_FIFO"
+        else
+            { _bb_in=1; bk_bnd_wait; } 2>/dev/null <> "$BK_BND_FIFO"
+        fi
+    done
+    if [ "$_bb_rc" != 124 ]; then
+        wait "$_bb_pid" 2>/dev/null; _bb_rc=$?
+        return 0
+    fi
+    if [ -z "$_bb_sv" ] && [ -z "$_bb_late" ]; then
+        wait "$_bb_pid" 2>/dev/null; _bb_rc=124
+        : > "$_bb_out"                       # never half an answer
+        if [ "$_bb_s" -lt "$_bb_full" ]; then
+            bk_bnd_note budget "$_bb_tag"
+            bk_syslog "Prikaz $_bb_tag neskoncil do zkraceneho limitu $_bb_s s, ukoncen."
+        else
+            bk_bnd_note timeout "$_bb_tag"
+            printf '%s\n' "$_bb_tag" >> "$BK_BND_SKIP" 2>/dev/null
+            bk_syslog "Prikaz $_bb_tag neskoncil do $_bb_s s, ukoncen; pristi beh ho vynecha."
+        fi
+        return 0
+    fi
+    bk_bnd_stuck=1
+    bk_bnd_note stuck "$_bb_tag"
+    rm -f "$BK_BND_FIFO" "$_bb_out"; : > "$_bb_out"; bk_bnd_fifo=""
+    if [ -n "$_bb_sv" ]; then
+        printf '%s %s %s\n' "$_bb_tag" "$_bb_sv" "$_bb_svs" >> "$BK_BND_SKIP" 2>/dev/null
+        bk_proc_where "$_bb_sv"
+        bk_syslog "Prikaz $_bb_tag (PID $_bb_sv, $_pw) neskoncil ani po SIGKILL - drzi ho jadro; dalsi behy ho vynechaji, dokud neskonci."
+    else
+        printf '%s\n' "$_bb_tag" >> "$BK_BND_SKIP" 2>/dev/null
+        bk_syslog "Prikaz $_bb_tag neskoncil do $_bb_s s a jeho vystup drzi proces mimo jeho strom; pristi beh ho vynecha."
+    fi
+    return 0
+}
+
 # G42: the WHOLE previous run, its POST included. The payload is assembled
 # before the POST, so a run can never report its own total - and the POST is
 # what usually pushes a minute run past its minute, which is the thing worth
@@ -1112,6 +1424,13 @@ bk_run_end() {
     _re_pid=""
     read -r _re_pid 2>/dev/null < "$BK_LOCK_DIR/pid"
     [ "$_re_pid" = "$$" ] || return 0
+    # The bounded calls' FIFO lives only while a run does: left in the
+    # private directory, it would block any reader that opens it, a
+    # `grep -r` over /var/run included.
+    [ -p "$BK_BND_FIFO" ] && rm -f "$BK_BND_FIFO" 2>/dev/null
+    # A body a POST left behind (the run was cut short inside it) holds the
+    # key. A test, not a fork, on the runs that left nothing.
+    [ -e "$BK_POST_BODY" ] && rm -f "$BK_POST_BODY" 2>/dev/null
     [ -n "$BK_RUN_COST_KEEP" ] && { rm -rf "$BK_LOCK_DIR"; return 0; }
     bk_uptime_cs
     if [ -n "$_up_cs" ] && [ -n "$BK_RUN_START_CS" ] && [ "$_up_cs" -ge "$BK_RUN_START_CS" ] 2>/dev/null; then
@@ -1127,6 +1446,30 @@ bk_run_end() {
     rm -rf "$BK_LOCK_DIR"
 }
 trap bk_run_end EXIT
+
+# Every POST body goes to the client from a file: the report, an action's
+# result and the service checks all carry the agent key, and as an argument
+# (curl -d, --post-data) the body sat in the client's argv, which every
+# local user reads in /proc/PID/cmdline, once a minute (R338). The file is
+# 0600 in the private directory, written by the printf builtin, read by
+# curl --data-binary @FILE (-d @FILE would strip newlines) or by
+# uclient-fetch and wget --post-file, and removed when the client is done
+# (or by the EXIT trap). A dry run never POSTs, so its cost is unchanged.
+#
+# bk_post_body BODY sets the data arguments: _cd_opt _cd_val for curl and
+# _pf_arg for uclient-fetch and wget. A body that cannot be written (a full
+# tmpfs) goes the old way, in argv, with a warning: a missing or cut file
+# would send an empty report, a 400 - and during a probation a refusal.
+BK_POST_BODY="$BK_PRIVATE_DIR/post.body"
+bk_post_body() { # BODY
+    if ( umask 077; printf '%s' "$1" > "$BK_POST_BODY" ) 2>/dev/null; then
+        _cd_opt=--data-binary; _cd_val="@$BK_POST_BODY"; _pf_arg="--post-file=$BK_POST_BODY"
+    else
+        rm -f "$BK_POST_BODY" 2>/dev/null
+        log_message "VAROVANI: Telo POSTu nejde zapsat do $BK_POST_BODY - posila se v argumentu klienta jako drive."
+        _cd_opt=-d; _cd_val="$1"; _pf_arg="--post-data=$1"
+    fi
+}
 
 # W1-B (MISS-owrt-bak): a self-update is on probation until the server has
 # accepted one report of the new version. The self-check before the swap
@@ -1249,10 +1592,25 @@ bk_upd_probation() {
 if { [ -f "$BK_UPD_PROBATION" ] || [ -f "$BK_UPD_MARK" ]; } && { [ "$DRY_RUN" != "1" ] || [ -n "$BK_TEST_RESPONSE" ]; }; then
     bk_upd_probation
 fi
-# A 4xx is the server refusing this version's report (a 5xx or no answer at
-# all can be the server's own trouble). Called from the POST's else branch.
+# An answer that says the REPORT is wrong is the server refusing this
+# version (a 5xx or no answer at all can be the server's own trouble):
+# 400 (JSON it cannot read), 413 (a body too large), 422. Every 4xx used to
+# count (R187): 401 is a key the server no longer knows - a monitor
+# archived, a key rotated - and 403, 404 and 429 are no verdict on the
+# version either, yet three of them rolled a good version back and barred
+# its file for good. They count nothing here; the run itself still counts
+# towards the 30-run limit, like a run that got no answer at all: a 403
+# can come from a filter in front of the server reacting to the new
+# payload, and a version that never gets a report through must still go.
+# bk_refused_code is that set - for the probation here and for the
+# heartbeat after the POST (E3) - and bk_upd_refused counts a refusal.
+# Both are called from the POST's else branch.
+bk_refused_code() { # HTTP_CODE -> 0 when the answer refuses the report itself
+    case "$1" in 400|413|422) return 0 ;; esac
+    return 1
+}
 bk_upd_refused() { # HTTP_CODE
-    case "$1" in 4[0-9][0-9]) ;; *) return 0 ;; esac
+    bk_refused_code "$1" || return 0
     bk_upd_probation_read || return 0
     printf '%s %s %s %s\n' "$_pb_v" "$_pb_sha" "$_pb_runs" "$((_pb_ref + 1))" > "$BK_UPD_PROBATION" 2>/dev/null
     return 0
@@ -1316,6 +1674,13 @@ now_ts=$(date +%s)
 # The uptime at the same moment: agent_time is moved on from here to the
 # payload without a second `date` (see agent_run_ms).
 bk_uptime_cs; BK_NOW_TS_CS=$_up_cs
+# The rates between two runs (WAN, IPv4/IPv6, LTE, disks) are timed by the
+# kernel's uptime, not by the wall clock: a router without an RTC boots in
+# the past and NTP steps its clock by hours, and a step between two runs
+# gave a zero or a negative interval - no sample, or one spread over hours.
+# Empty when the uptime cannot be read: then no rate, not a guessed one.
+bk_mono_s=""
+case "$BK_NOW_TS_CS" in ''|*[!0-9]*) ;; *) bk_mono_s=$((BK_NOW_TS_CS / 100)) ;; esac
 BK_CORES_NOW="$BK_PRIVATE_DIR/cores.now"
 BK_CORES_PREV="$BK_PRIVATE_DIR/cores.prev"
 # One builtin loop instead of the `grep '^cpu '` fork: the aggregate line and
@@ -1430,20 +1795,27 @@ fi
 # se rovnou /. ---
 df_target="/overlay"
 [ -d "$df_target" ] || df_target="/"
-hdd=$(df -P "$df_target" 2>/dev/null | tail -n 1 | awk '{gsub("%","",$5); print $5}')
+# Bounded (C1): statfs on a dead overlay waits in the kernel. The last
+# line's 5th column, parsed with builtins (it was tail | awk, 4 forks); a
+# value that is not plain digits - df's own header word on a failure - is
+# null, never a bare word in the JSON.
+hdd=""
+bk_bounded 5 df_root "$BK_BND_OUT" df -P "$df_target"
+while read -r _ _ _ _ _df5 _; do hdd=${_df5%\%}; done < "$BK_BND_OUT" 2>/dev/null
+: > "$BK_BND_OUT"
 # df selhal (chybejici mountpoint, prava) - nevime, ne "prazdny disk".
-[ -z "$hdd" ] && hdd="null"
+case "$hdd" in ''|*[!0-9]*) hdd="null" ;; esac
 
 # --- 2b. Btrfs stav - jen zarizeni s btrfs (napr. Turris) ho maji, klasicky
 # OpenWrt squashfs+jffs2/overlay btrfs vubec nezna a prikaz jen tise selze
 # (zustane null). Soucet vsech 5 typu chyb pres vsechny disky v poli -
 # 0 = zdrave, cokoli vic znamena problem se zapisem/ctenim/checksumy.
+# An ioctl on the root filesystem every minute, so it is bounded like df.
 btrfs_errors="null"
 if command -v btrfs >/dev/null 2>&1; then
-    btrfs_out=$(btrfs device stats "$df_target" 2>/dev/null)
-    if [ -n "$btrfs_out" ]; then
-        btrfs_errors=$(echo "$btrfs_out" | awk '{sum += $NF} END {print sum+0}')
-    fi
+    bk_bounded 5 btrfs "$BK_BND_OUT" btrfs device stats "$df_target"
+    [ -s "$BK_BND_OUT" ] && btrfs_errors=$(awk '{sum += $NF} END {print sum+0}' "$BK_BND_OUT")
+    : > "$BK_BND_OUT"
 fi
 
 # --- 2c. Flash Wear / Disk Write Rate (čte zapsané sektory z /proc/diskstats) ---
@@ -1720,15 +2092,15 @@ if [ -n "$wan_l3_device" ] && [ -f /proc/net/dev ]; then
                 prev_dev=$(cut -d',' -f2 "$NET_STATE_FILE" 2>/dev/null)
                 prev_bytes=$(cut -d',' -f3 "$NET_STATE_FILE" 2>/dev/null)
             fi
-            if [ "$prev_dev" = "$wan_l3_device" ] && [ -n "$prev_ts" ] && [ -n "$prev_bytes" ]; then
-                elapsed=$((now_ts - prev_ts))
+            if [ "$prev_dev" = "$wan_l3_device" ] && [ -n "$bk_mono_s" ] && [ -n "$prev_ts" ] && [ -n "$prev_bytes" ]; then
+                elapsed=$((bk_mono_s - prev_ts))
                 delta=$((net_bytes - prev_bytes))
                 if [ "$elapsed" -gt 0 ] && [ "$delta" -ge 0 ]; then
                     bk_fdiv "$delta" "$((elapsed * 1024))" 1; net=$_fd
                 fi
             fi
         fi
-        echo "${now_ts},${wan_l3_device},${net_bytes}" > "$NET_STATE_FILE" 2>/dev/null || true
+        echo "${bk_mono_s},${wan_l3_device},${net_bytes}" > "$NET_STATE_FILE" 2>/dev/null || true
     fi
 fi
 
@@ -1749,8 +2121,8 @@ if [ -n "$v4_bytes" ] && [ "$v4_bytes" -gt 0 ]; then
             prev_v4=$(cut -d',' -f2 "$NET_IP_STATE_FILE" 2>/dev/null)
             prev_v6=$(cut -d',' -f3 "$NET_IP_STATE_FILE" 2>/dev/null)
         fi
-        if [ -n "$prev_ts" ] && [ -n "$prev_v4" ] && [ "$now_ts" -gt "$prev_ts" ]; then
-            elapsed=$((now_ts - prev_ts))
+        if [ -n "$prev_ts" ] && [ -n "$prev_v4" ] && [ -n "$bk_mono_s" ] && [ "$bk_mono_s" -gt "$prev_ts" ] 2>/dev/null; then
+            elapsed=$((bk_mono_s - prev_ts))
             d_v4=$((v4_bytes - prev_v4))
             # An unreadable /proc/net/snmp6 leaves v6_bytes empty; $(( )) would
             # quietly treat that as 0 and report a fabricated 0.0 KB/s.
@@ -1764,7 +2136,7 @@ if [ -n "$v4_bytes" ] && [ "$v4_bytes" -gt 0 ]; then
             fi
         fi
     fi
-    echo "${now_ts},${v4_bytes},${v6_bytes}" > "$NET_IP_STATE_FILE" 2>/dev/null || true
+    echo "${bk_mono_s},${v4_bytes},${v6_bytes}" > "$NET_IP_STATE_FILE" 2>/dev/null || true
 fi
 
 # --- 4b. Realna smerovatelna IPv6 - hleda se na samostatnem logickem rozhrani
@@ -1813,17 +2185,19 @@ fi
 # and tx_dropped only), and a zero nobody measured is not data.
 #
 # Reads one sysfs number into $_wv, no fork; empty when the file cannot be
-# read or does not hold a plain number.
+# read or does not hold a plain number (bk_uint). The kernel never prints
+# one with a leading zero; a 007 would go out as a bare 007 the server
+# refuses, and $(( )) would read it as octal.
 bk_netnum() {
     _wv=""
     [ -r "$1" ] && read -r _wv < "$1" 2>/dev/null
-    case "$_wv" in ''|*[!0-9]*) _wv="" ;; esac
+    bk_uint "$_wv" || _wv=""
 }
 # The same for a sysfs number that may be negative (a hwmon temperature).
 bk_sysint() {
     _wv=""
     [ -r "$1" ] && read -r _wv < "$1" 2>/dev/null
-    case "${_wv#-}" in ''|*[!0-9]*) _wv="" ;; esac
+    bk_uint "${_wv#-}" || _wv=""
 }
 wan_link_dev=""; wan_link_mbit="null"; wan_carrier_down_count="null"
 # Every netdev the walk passed through, for the SQM match of the path cache:
@@ -2138,7 +2512,19 @@ else
     elif command -v apk >/dev/null 2>&1; then
         # `apk list` pise hlavicku i prazdne radky, proto se pocitaji jen
         # radky zacinajici nazvem balicku.
-        upgradable_packages=$(apk list --upgradable 2>/dev/null | grep -c '^[a-zA-Z0-9]' | xargs)
+        #
+        # Without a repository index apk knows of no newer package: it warns
+        # "opening from cache ...packages.adb: No such file", exits 0 and
+        # lists nothing, and that was sent as 0 updates (R40). `apk update`
+        # keeps the index as /var/cache/apk/APKINDEX.*.tar.gz, and /var is
+        # tmpfs: after every reboot it is gone until someone updates. No
+        # index is unknown, like opkg without its lists, and apk is not
+        # asked at all (measured on the OpenWrt snapshot image).
+        _apk_idx=0
+        for _f in /var/cache/apk/APKINDEX.*; do [ -e "$_f" ] && _apk_idx=1; break; done
+        if [ "$_apk_idx" = 1 ]; then
+            upgradable_packages=$(apk list --upgradable 2>/dev/null | grep -c '^[a-zA-Z0-9]' | xargs)
+        fi
         installed_packages=$(apk list --installed 2>/dev/null | grep -c '^[a-zA-Z0-9]' | xargs)
         # Kazdy pocet se overuje zvlast - kdyz selze jen jeden prikaz, nema
         # to zneplatnit i ten druhy.
@@ -2196,21 +2582,11 @@ fi
 #  výsledky vždy přepsala vylepšená verze níže, jen stály CPU navíc.)
 
 # --- DNS (dnsmasq stats) ---
+# Read from `ubus call dnsmasq metrics` once the DNS engine is known (see
+# below the resolver detection); null on a router whose DNS is not dnsmasq.
 dns_queries="null"
 dns_cache_hits="null"
 dns_cache_misses="null"
-if [ -f /tmp/dnsmasq.stats ]; then
-    dns_queries=$(awk '/queries received/ {print $1}' /tmp/dnsmasq.stats 2>/dev/null)
-    dns_cache_hits=$(awk '/cache hits/ {print $1}' /tmp/dnsmasq.stats 2>/dev/null)
-    dns_cache_misses=$(awk '/cache misses/ {print $1}' /tmp/dnsmasq.stats 2>/dev/null)
-fi
-# (dnsmasq never writes /tmp/dnsmasq.stats; SIGUSR1 makes it log its statistics
-#  to syslog. The old branch sent that signal every minute, which only filled
-#  the log buffer - and on Turris wrote to eMMC - without ever yielding a
-#  number. Without the stats file these stay null.)
-[ -z "$dns_queries" ] && dns_queries="null"
-[ -z "$dns_cache_hits" ] && dns_cache_hits="null"
-[ -z "$dns_cache_misses" ] && dns_cache_misses="null"
 
 # --- Firewall packet counters (iptables/nftables) ---
 fw_accepted="null"
@@ -2240,6 +2616,7 @@ fw_rejected="null"
 # Output: "FW4 FT |ACCEPT|DROP|REJECT" (an empty sum = no counted rule), and
 # nothing at all when nft printed nothing - "an empty kernel" stays what it
 # was before: no counters from nft, then the iptables branch.
+# rc: nft's exit status, passed (-v) with the second listing only.
 BK_NFT_AWK='
     length($0) > 0 { any = 1 }
     index($0, "table inet fw4") { fw4 = 1 }
@@ -2261,7 +2638,10 @@ BK_NFT_AWK='
             if (hr) { sr += f[i+1]; nr++ }
         }
     }
-    END { if (any) print fw4 " " ft " |" (na > 0 ? sa : "") "|" (nd > 0 ? sd : "") "|" (nr > 0 ? sr : "") }'
+    END {
+        if (any) print fw4 " " ft " |" (na > 0 ? sa : "") "|" (nd > 0 ? sd : "") "|" (nr > 0 ? sr : "")
+        else if (rc != "" && rc != 0) print "FAILED"
+    }'
 
 # Secte sloupec pkts u radku iptables s danym cilem (ACCEPT/DROP/REJECT).
 _ipt_target_packets() {
@@ -2282,20 +2662,35 @@ bk_nft_out=""
 bk_nft_fw4=0
 bk_nft_ft=0
 bk_have_nft=0
+bk_nft_failed=0
+bk_nft_hung=0
 if command -v nft >/dev/null 2>&1; then
     bk_have_nft=1
-    bk_nft_out=$(nft -t list ruleset 2>/dev/null | awk "$BK_NFT_AWK")
+    # nft asks the kernel over netlink, under the nfnl mutex: bounded.
+    bk_bounded 5 nft "$BK_BND_OUT" nft -t list ruleset
+    [ "$_bb_rc" -lt 124 ] && bk_nft_out=$(awk "$BK_NFT_AWK" "$BK_BND_OUT")
     # An nft too old for -t fails without printing anything, and so answers
     # like an empty kernel: ask once more without it. On a kernel that really
     # is empty this lists nothing a second time; the answer is the same.
-    [ -n "$bk_nft_out" ] || bk_nft_out=$(nft list ruleset 2>/dev/null | awk "$BK_NFT_AWK")
+    # This second answer carries nft's exit status: an nft that could not
+    # ask the kernel at all is no empty kernel, and its "no fw4 table" was
+    # three reports later an alert that the firewall was off.
+    if [ -z "$bk_nft_out" ] && [ "$_bb_rc" -lt 124 ]; then
+        bk_bounded 5 nft "$BK_BND_OUT" nft list ruleset
+        [ "$_bb_rc" -lt 124 ] && bk_nft_out=$(awk -v rc="$_bb_rc" "$BK_NFT_AWK" "$BK_BND_OUT")
+        [ "$bk_nft_out" = "FAILED" ] && { bk_nft_failed=1; bk_nft_out=""; }
+    fi
+    # Out of time, skipped or stuck, nft told nothing either: unknown. And
+    # iptables-nft would wait on the same mutex, so it is not asked instead.
+    [ "$_bb_rc" -ge 124 ] && { bk_nft_failed=1; bk_nft_hung=1; }
+    : > "$BK_BND_OUT"
 fi
 if [ -n "$bk_nft_out" ]; then
     bk_nft_fw4=${bk_nft_out%% *}; _fw_r=${bk_nft_out#* }
     bk_nft_ft=${_fw_r%% *}; _fw_r=${_fw_r#* |}
     fw_accepted=${_fw_r%%|*}; _fw_r=${_fw_r#*|}
     fw_dropped=${_fw_r%%|*}; fw_rejected=${_fw_r#*|}
-elif command -v iptables >/dev/null 2>&1; then
+elif [ "$bk_nft_hung" != 1 ] && command -v iptables >/dev/null 2>&1; then
     fw_accepted=$(_ipt_target_packets ACCEPT)
     fw_dropped=$(_ipt_target_packets DROP)
     fw_rejected=$(_ipt_target_packets REJECT)
@@ -2319,7 +2714,9 @@ fi
 # No nft and no iptables is still null: "we do not know" is not "off", and the
 # server raises nothing on a null.
 firewall_enabled="null"
-if [ "$bk_have_nft" = 1 ]; then
+if [ "$bk_have_nft" = 1 ] && [ "$bk_nft_failed" = 1 ]; then
+    : # nft could not tell: unknown, as without nft
+elif [ "$bk_have_nft" = 1 ]; then
     case "$bk_nft_fw4" in
         1) firewall_enabled="true" ;;
         *) firewall_enabled="false" ;;
@@ -2352,8 +2749,11 @@ done
 # --- WireGuard peers (if wg command or wg0 interface exists) ---
 wireguard_peers_json="[]"
 if command -v wg >/dev/null 2>&1; then
-    wg_dump=$(wg show all dump 2>/dev/null)
-    if [ -n "$wg_dump" ]; then
+    # Generic netlink, bounded. A dump that did not come is no "no peers":
+    # out of time, skipped or stuck, the list is null.
+    bk_bounded 3 wg "$BK_BND_OUT" wg show all dump
+    [ "$_bb_rc" -ge 124 ] && wireguard_peers_json="null"
+    if [ -s "$BK_BND_OUT" ]; then
         # `wg show all dump`: the first line per interface has 5 columns
         # (iface, PRIVATE key, pubkey, port, fwmark), every peer line 9
         # (iface, pubkey, psk, endpoint, allowed-ips, handshake, rx, tx,
@@ -2362,7 +2762,7 @@ if command -v wg >/dev/null 2>&1; then
         # the server rejected the JSON - so a router with WireGuard up sent
         # no telemetry at all - and the interface line leaked a private-key
         # prefix as "public_key".
-        wireguard_peers_json=$(echo "$wg_dump" | awk '
+        wireguard_peers_json=$(awk '
         BEGIN { printf "[" }
         NF < 9 { next }
         {
@@ -2380,8 +2780,10 @@ if command -v wg >/dev/null 2>&1; then
             printf "{\"interface\":\"%s\",\"public_key\":\"%s\",\"endpoint\":\"%s\",\"latest_handshake\":%s,\"rx_bytes\":%s,\"tx_bytes\":%s}", $1, substr($2,1,12)"...", endpoint, handshake, rx, tx;
             count++;
         }
-        END { printf "]" }')
+        END { printf "]" }' "$BK_BND_OUT")
     fi
+    # Each interface's first line carries its PRIVATE key: gone at once.
+    : > "$BK_BND_OUT"
 fi
 
 # --- Vysledky mereni rychlosti (librespeed-cli) ---
@@ -2412,14 +2814,20 @@ speedtests_json="[]"
 speedtests_newest=""
 speed_listed=""
 # An INTERVAL flag: the report covers the last ~60 s, so a test that ended
-# half a minute ago still owns this report's CPU numbers. The file-name
-# format of the result files is not confirmed on hardware (data_dir was empty
-# when the router was read), so "new in this listing" alone sets it, which
-# errs towards skipping one alert evaluation rather than raising a false one.
+# half a minute ago still owns this report's CPU numbers. It is set by a file
+# newer than the newest one the PREVIOUS run listed (field 10 of the last
+# uplink ring line, see below). It was "any file not yet confirmed", and a
+# file the server never confirms - a result without speeds is never sent -
+# kept it true for good, while the server skipped CPU alerts, anomalies and
+# slow-DNS checks for every report. Without a usable previous run (the first
+# run, a gap, a reboot) there is nothing to compare with, and an unconfirmed
+# file sets it for that one run: that errs towards skipping one alert
+# evaluation rather than raising a false one.
 speedtest_active="false"
 if [ -d "$LIBRESPEED_DIR" ]; then
     last_sent=""
     [ -f "$LIBRESPEED_STATE_FILE" ] && IFS= read -r last_sent < "$LIBRESPEED_STATE_FILE" 2>/dev/null
+    bk_uptime_cs; _sp_up="$_up_cs"
 
     # ONE awk decides which files are opened at all. 0.1.6 ran basename + tr
     # per file per run (two forks each, on the whole directory) only to throw
@@ -2429,7 +2837,19 @@ if [ -d "$LIBRESPEED_DIR" ]; then
     # At most 50 per report and OLDEST first: a router that was offline for a
     # week catches up report by report instead of sending a 500-item payload
     # that the 64-key / 8 KB pass-through would shed.
-    speed_sel=$(find "$LIBRESPEED_DIR" -type f -name '*.json' 2>/dev/null | sort | awk -v last_sent="$last_sent" '
+    speed_sel=$(find "$LIBRESPEED_DIR" -type f -name '*.json' 2>/dev/null | sort | awk -v last_sent="$last_sent" \
+        -v ring="$BK_PRIVATE_DIR/uplink.ring" -v up="$_sp_up" '
+        # The previous run is the last line of the uplink ring, and only one
+        # of this boot from the last 150 s says what it listed - the rule the
+        # uplink evaluation below applies to the same line.
+        BEGIN {
+            while ((getline l < ring) > 0) if (l ~ /^[0-9]+[|]/ && index(l, ";") == 0) last = l;
+            close(ring);
+            if (last != "" && up != "") {
+                split(last, pv, "|");
+                if (pv[1] + 0 < up + 0 && up - pv[1] <= 15000) { known = 1; prev_listed = pv[10] }
+            }
+        }
         {
             n = split($0, p, "/"); base = p[n]; sub(/\.json$/, "", base);
             if (base == "") next;
@@ -2444,7 +2864,7 @@ if [ -d "$LIBRESPEED_DIR" ]; then
         END {
             # The newest name in the whole directory, sent or not, for the
             # uplink ring: a later result newer than it is a fresh one.
-            print (c ? 1 : 0) "|" nb;
+            print ((known ? (nb != "" && nb > prev_listed) : c) ? 1 : 0) "|" nb;
             for (i = 1; i <= c && i <= 50; i++) print path[i];
         }')
     speed_files=""
@@ -2474,27 +2894,40 @@ fi
 filesystems_json="[]"
 if command -v df >/dev/null 2>&1; then
     # -T (typ FS) umi coreutils i novejsi busybox; kdyz ne, jede se bez typu.
-    df_out=$(df -PT 2>/dev/null) || df_out=""
+    # Bounded (C1) under its own tag, so a hung data disk does not take hdd
+    # (df_root) with it. The output stays in df.out for the disk collector
+    # below. One failing mount makes df exit non-zero but still lists the
+    # others: kept, where it used to fall back to df -P and lose every type.
+    # An old busybox without -T prints nothing: asked once more, never after
+    # a timeout.
+    bk_bounded 5 df_fs "$BK_DF_OUT" df -PT
     df_has_type=1
-    if [ -z "$df_out" ]; then
-        df_out=$(df -P 2>/dev/null)
+    if [ ! -s "$BK_DF_OUT" ] && [ "$_bb_rc" -lt 124 ]; then
+        bk_bounded 5 df_fs "$BK_DF_OUT" df -P
         df_has_type=0
     fi
-    if [ -n "$df_out" ]; then
-        filesystems_json=$(echo "$df_out" | awk -v has_type="$df_has_type" '
+    if [ -s "$BK_DF_OUT" ]; then
+        # The mount point is everything after the percentage, spaces and all
+        # (it was its first word), escaped for JSON like every name the agent
+        # sends: a quote in "/mnt/usb #1 "disk"" would have broken the payload.
+        filesystems_json=$(awk -v has_type="$df_has_type" '
+            function esc(s,   o, c, i, n) { gsub(/[\001-\037]/, "", s); if (!index(s, "\\") && !index(s, "\"")) return s; o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); o = o ((c == "\\" || c == "\"") ? "\\" c : c) } return o }
             NR == 1 { next }
             {
-                if (has_type) { dev=$1; type=$2; total=$3; used=$4; avail=$5; pct=$6; mnt=$7 }
-                else          { dev=$1; type="";  total=$2; used=$3; avail=$4; pct=$5; mnt=$6 }
+                first = has_type ? 7 : 6
+                if (has_type) { dev=$1; type=$2; total=$3; used=$4; avail=$5; pct=$6 }
+                else          { dev=$1; type="";  total=$2; used=$3; avail=$4; pct=$5 }
+                mnt = ""
+                for (i = first; i <= NF; i++) mnt = mnt (i > first ? " " : "") $i
                 if (mnt == "") next;
                 if (type ~ /^(tmpfs|devtmpfs|proc|sysfs|debugfs|cgroup|overlayfs)$/) next;
                 if (has_type == 0 && dev ~ /^(tmpfs|devtmpfs|none|proc|sysfs)$/) next;
                 gsub("%", "", pct);
                 if (pct !~ /^[0-9]+$/) next;
                 printf "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\",\"total_kb\":%s,\"used_kb\":%s,\"avail_kb\":%s,\"used_pct\":%s}",
-                       (n++ ? "," : "["), mnt, dev, type, total+0, used+0, avail+0, pct+0;
+                       (n++ ? "," : "["), esc(mnt), esc(dev), esc(type), total+0, used+0, avail+0, pct+0;
             }
-            END { printf "%s", (n ? "]" : "[]") }')
+            END { printf "%s", (n ? "]" : "[]") }' "$BK_DF_OUT")
     fi
 fi
 [ -z "$filesystems_json" ] && filesystems_json="[]"
@@ -2516,7 +2949,7 @@ diskdev_active=" "
 # and the disk health list have to describe the same disks, and in a test
 # those are the fake root's, not the CI runner's.
 if [ -f "$BK_PROC/diskstats" ]; then
-    diskdev_now=$now_ts   # the run's clock, not one more `date` fork
+    diskdev_now=$bk_mono_s   # the kernel's uptime, see bk_mono_s
     # Kotva $ za nazvem znamenala, ze `mmcblk` sedelo jen na zarizeni doslova
     # pojmenovane "mmcblk" - jenze skutecne se jmenuje mmcblk0. Stejne tak
     # mtdblock0 a ubiblock0_0. Ze seznamu tedy vypadlo hlavni uloziste routeru
@@ -2741,10 +3174,13 @@ smart_due=""
 : >> "$STORAGE_STATIC"; : >> "$SMART_CACHE"
 # Without `df -T` the type column is missing and every other column shifts, so
 # the join would read a size as a mount point. Better no mount than a wrong one.
-_df_body=""
-[ "$df_has_type" = 1 ] && _df_body="$df_out"
-_storage_out=$(printf '%s\n' "$_df_body" | awk -v smartctl="$have_smartctl" -v active="$diskdev_active" -v now="$now_ts" \
-    -v stuck="$smart_stuck" -v interval="$SMART_INTERVAL_SEC" "$BK_STORAGE_AWK" "$STORAGE_STATIC" "$SMART_CACHE" -)
+# The df -PT body comes from df.out (bounded above); without the type column
+# the collector reads nothing in its place. The file is emptied afterwards.
+_df_body_file="$BK_DF_OUT"
+[ "$df_has_type" = 1 ] || _df_body_file=/dev/null
+_storage_out=$(awk -v smartctl="$have_smartctl" -v active="$diskdev_active" -v now="$now_ts" \
+    -v stuck="$smart_stuck" -v interval="$SMART_INTERVAL_SEC" "$BK_STORAGE_AWK" "$STORAGE_STATIC" "$SMART_CACHE" - < "$_df_body_file")
+: > "$BK_DF_OUT"
 # Last '#': a mount path may contain one, a device name cannot.
 storage_disks_json=${_storage_out%#*}
 smart_due=${_storage_out##*#}
@@ -2764,7 +3200,7 @@ smart_due=${_storage_out##*#}
 # jadro to neumi" misto toho, aby jen mlcky nic neukazalo.
 top_io_json="[]"
 io_accounting_json="false"
-if [ -r /proc/1/io ]; then
+if [ -r "$BK_PROC/1/io" ]; then
     io_accounting_json="true"
 fi
 if [ "$io_accounting_json" = "true" ]; then
@@ -2776,21 +3212,34 @@ if [ "$io_accounting_json" = "true" ]; then
     # open(), and busybox awk treats an unopenable input file as fatal - it
     # would abort mid-scan and silently truncate the ranking. getline just
     # returns -1 for the vanished ones.
+    # Ranked inside awk, as a number: busybox `sort -rn` reads through
+    # atoi(), which overflows past 2^31, and the biggest writers - past 2 GiB
+    # on any router up for a while - came last. Through $BK_PROC, so the e2e
+    # can plant them.
     top_io_json=$(
-        for io_file in /proc/[0-9]*/io; do [ -r "$io_file" ] && printf '%s\n' "$io_file"; done | awk '
+        for io_file in "$BK_PROC"/[0-9]*/io; do [ -r "$io_file" ] && printf '%s\n' "$io_file"; done | awk '
             {
-                f = $0; pid = f; sub(/^\/proc\//, "", pid); sub(/\/io$/, "", pid);
+                f = $0; dir = f; sub(/\/io$/, "", dir); pid = dir; sub(/^.*\//, "", pid);
                 wb = "";
                 while ((getline line < f) > 0) {
                     if (line ~ /^write_bytes:/) { split(line, a, " "); wb = a[2] }
                 }
                 close(f);
                 if (wb == "" || wb + 0 <= 0) next;
-                cf = "/proc/" pid "/comm"; name = "";
+                cf = dir "/comm"; name = "";
                 if ((getline name < cf) > 0) close(cf);
                 close(cf);
-                if (name != "") print wb "|" pid "|" name;
-            }' 2>/dev/null | sort -rn | head -5 | awk -F'|' '
+                if (name != "") { n++; w[n] = wb; p[n] = pid; nm[n] = name }
+            }
+            END {
+                for (k = 1; k <= 5; k++) {
+                    best = 0
+                    for (i = 1; i <= n; i++) if (!(i in used) && (best == 0 || w[i] + 0 > w[best] + 0)) best = i
+                    if (best == 0) break
+                    used[best] = 1
+                    print w[best] "|" p[best] "|" nm[best]
+                }
+            }' 2>/dev/null | awk -F'|' '
             # A process names itself, quotes included: escaped as in
             # BK_STORAGE_AWK, character by character (see there).
             function esc(s,   o, c, i, n) { gsub(/[\001-\037]/, "", s); if (!index(s, "\\") && !index(s, "\"")) return s; o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); o = o ((c == "\\" || c == "\"") ? "\\" c : c) } return o }
@@ -2823,21 +3272,26 @@ if command -v top >/dev/null 2>&1; then
     #
     # Dohledat rodicovstvi az potom nejde: proces uz je mrtvy a /proc o nem nic
     # nevi. $! je jediny spolehlivy zpusob, jak jeho PID znat.
-    BK_TOP_OUT="/tmp/status-agent-openwrt-top.$$"
+    # A walk of every /proc entry, bounded; the snapshot sits in the private
+    # directory and is emptied after the parse.
+    BK_TOP_OUT="$BK_PRIVATE_DIR/top.out"
     # busybox top has no -w: the procps form failed first on every run and
     # each report paid for two top invocations. Pick the form once.
     bk_top_args="-bn1 -w 512"
     case "$(readlink -f "$(command -v top)" 2>/dev/null)" in *busybox*) bk_top_args="-bn1" ;; esac
-    COLUMNS=512 top $bk_top_args >"$BK_TOP_OUT" 2>/dev/null &
-    bk_top_pid=$!
-    wait "$bk_top_pid" 2>/dev/null
+    # env execs top, so the bounded call's PID is top's own: the sampler's
+    # line is still told apart below.
+    # shellcheck disable=SC2086
+    bk_bounded 5 top "$BK_TOP_OUT" env COLUMNS=512 top $bk_top_args
+    bk_top_pid=$_bb_pid
     # `-s` asks the question without reading the file into the shell: the
     # awk below reads the snapshot itself.
-    if [ ! -s "$BK_TOP_OUT" ] && [ "$bk_top_args" != "-bn1" ]; then
-        COLUMNS=512 top -bn1 >"$BK_TOP_OUT" 2>/dev/null &
-        bk_top_pid=$!
-        wait "$bk_top_pid" 2>/dev/null
+    if [ ! -s "$BK_TOP_OUT" ] && [ "$_bb_rc" -lt 124 ] && [ "$bk_top_args" != "-bn1" ]; then
+        bk_bounded 5 top "$BK_TOP_OUT" env COLUMNS=512 top -bn1
+        bk_top_pid=$_bb_pid
     fi
+    # A snapshot that did not come is no "nothing ran": unknown.
+    [ "$_bb_rc" -ge 124 ] && { top_cpu_json="null"; top_ram_json="null"; }
     if [ -s "$BK_TOP_OUT" ]; then
         # ONE awk over the snapshot. It was cat + a parse + a PID filter + two
         # rankings of `awk | sort -rn | head -5 | awk` each: 17 forks, and the
@@ -2870,7 +3324,8 @@ if command -v top >/dev/null 2>&1; then
                 h = toupper($i);
                 if (h == "%CPU" || h == "CPU%") cpu_i = i;
                 else if (h == "%VSZ" || h == "%MEM" || h == "MEM%") mem_i = i;
-                else if (h == "VSZ" || h == "RSS" || h == "RES") vsz_i = i;
+                else if (h == "RSS" || h == "RES") rss_i = i;
+                else if (h == "VSZ") vsz_i = i;
                 else if (h == "COMMAND" || h == "CMD" || h == "PROCESS") cmd_i = i;
                 else if (h == "PID") pid_i = i;
             }
@@ -2880,12 +3335,28 @@ if command -v top >/dev/null 2>&1; then
             cpu = (cpu_i ? $cpu_i : "");
             gsub(/%/, "", cpu);
             if (cpu !~ /^[0-9]+(\.[0-9]+)?$/) cpu = "";
-            # Pamet: VSZ/RSS je v kB (busybox pouziva pripony m/g)
-            raw = (vsz_i ? $vsz_i : "");
+            # Memory is the resident set. procps top prints it (RES, in kB
+            # or with an m/g suffix). busybox top up to 1.36 (OpenWrt 24.10,
+            # Turris) prints only VSZ, the mapped address space: a Go binary
+            # such as AdGuardHome maps about 1 GB on a 512 MB router. So with
+            # only VSZ in the header the RSS comes from /proc/PID/status, the
+            # /proc top itself read. No VmRSS line is a kernel thread (0);
+            # an unreadable file is a process gone since the snapshot, and
+            # its memory stays unknown.
             mb = "";
-            if (raw ~ /^[0-9]+(\.[0-9]+)?[mM]$/) { sub(/[mM]$/, "", raw); mb = raw + 0; }
-            else if (raw ~ /^[0-9]+(\.[0-9]+)?[gG]$/) { sub(/[gG]$/, "", raw); mb = (raw + 0) * 1024; }
-            else if (raw ~ /^[0-9]+(\.[0-9]+)?[kK]?$/) { sub(/[kK]$/, "", raw); mb = (raw + 0) / 1024; }
+            if (rss_i) {
+                raw = $rss_i;
+                if (raw ~ /^[0-9]+(\.[0-9]+)?[mM]$/) { sub(/[mM]$/, "", raw); mb = raw + 0; }
+                else if (raw ~ /^[0-9]+(\.[0-9]+)?[gG]$/) { sub(/[gG]$/, "", raw); mb = (raw + 0) * 1024; }
+                else if (raw ~ /^[0-9]+(\.[0-9]+)?[kK]?$/) { sub(/[kK]$/, "", raw); mb = (raw + 0) / 1024; }
+            } else if (vsz_i) {
+                sf = "/proc/" $pid_i "/status";
+                if ((getline sl < sf) > 0) {
+                    mb = 0;
+                    do { if (sl ~ /^VmRSS:/) { split(sl, sv, " "); mb = sv[2] / 1024; break } } while ((getline sl < sf) > 0);
+                }
+                close(sf);
+            }
             # busybox top kresli strom procesu: COMMAND zacina glyfem
             # (`- , |- , +-) a skutecny prikaz je az za nim. Driv se proto
             # jako jmeno ulozilo doslova "`-".
@@ -2937,7 +3408,7 @@ if command -v top >/dev/null 2>&1; then
                 [ "$bk_top_names" = " " ] && bk_top_names="" ;;
         esac
     fi
-    rm -f "$BK_TOP_OUT" 2>/dev/null
+    : > "$BK_TOP_OUT"
 fi
 [ -z "$top_cpu_json" ] && top_cpu_json="[]"
 [ -z "$top_ram_json" ] && top_ram_json="[]"
@@ -2947,25 +3418,61 @@ mwan3_policies_json="[]"
 mwan3_active_gw=""
 if [ -f /etc/config/mwan3 ]; then
     # `mwan3 status` prints " interface wan is online and tracking is
-    # active". The old grep for "active" returned the word "active" as the
-    # gateway, and the policy scan never saw a policy line before the
-    # interface section, so every entry carried an empty policy name.
+    # active" per interface, then "Current ipv4 policies:" with every policy
+    # ("balanced:") and the members it routes over now (" wan (50%)"), or
+    # one word without a share (" unreachable", " default", " blackhole").
     #
-    # One awk straight on the output (it was held in the shell and read twice,
-    # by printf | sed | head and by printf | awk: 8 forks, now 3). Line 1 is
-    # "G" + the gateway: the name in the FIRST "interface NAME is online" line,
-    # what the sed + head -1 printed (empty when that name is empty). Line 2
-    # is the policy list. Nothing is printed when mwan3 printed nothing, and
-    # the defaults stay, as they did when the status was empty.
-    _mw_out=$(mwan3 status 2>/dev/null | awk '
-    length($0) > 0 { any = 1 }
-    !gwdone && /^ *interface [^ ]* is online/ { s = $0; sub(/^ *interface /, "", s); gw = substr(s, 1, index(s, " ") - 1); gwdone = 1 }
-    /^ *interface [^ ]+ is (online|offline|disabled)/ {
-        st = ($4 == "online") ? "online" : "offline";
-        if (count > 0) js = js ", ";
-        js = js sprintf("{\"policy\":null,\"interface\":\"%s\",\"status\":\"%s\"}", $2, st); count++
+    # The gateway is the one member of the policy the catch-all IPv4 rule
+    # uses - the rule with no source, port, protocol or ipset match and a
+    # destination of 0.0.0.0/0 or none, the first such in uci order, as
+    # mwan3 matches them. It was the first online interface in config order,
+    # which is not what routes: a failover policy whose lower metric is the
+    # second interface, or a balanced one over both, showed the first. A
+    # policy over two or more members is balancing and has no single
+    # gateway, and an unknown policy has none either: null. Every interface
+    # keeps the state mwan3 names (connecting and disabled were "offline",
+    # and any other state was dropped).
+    #
+    # The uci rules and the status go through ONE awk, split by a marker
+    # line uci never prints. Nothing is printed when mwan3 printed nothing,
+    # and the defaults stay.
+    _mw_out=$({ uci -q show mwan3 2>/dev/null; echo '@@bk-mwan3-status@@'; mwan3 status 2>/dev/null; } | awk '
+    $0 == "@@bk-mwan3-status@@" { st_part = 1; next }
+    !st_part {
+        eq = index($0, "="); if (!eq) next;
+        key = substr($0, 1, eq - 1); val = substr($0, eq + 1);
+        gsub(/^'"'"'|'"'"'$/, "", val);
+        n = split(key, k, ".");
+        if (n == 2 && val == "rule") { nr++; rs[nr] = k[2]; ri[k[2]] = nr; next }
+        if (n == 3 && (k[2] in ri)) ro[k[2], k[3]] = val;
+        next
     }
-    END { if (any) printf "G%s\n[%s]", gw, js }')
+    length($0) > 0 { any = 1 }
+    /^ *interface [^ ]+ is [^ ]+/ {
+        st = $4; if (st !~ /^[a-z]+$/) st = "unknown";
+        if (count > 0) js = js ", ";
+        js = js sprintf("{\"policy\":null,\"interface\":\"%s\",\"status\":\"%s\"}", $2, st); count++;
+        next
+    }
+    # A section header holds a space; a policy name cannot.
+    /^[^ ].*:$/ && index($0, " ") { sec = ($0 == "Current ipv4 policies:"); pol = ""; next }
+    sec && /^[A-Za-z0-9_]+:$/ { pol = substr($0, 1, length($0) - 1); nm[pol] = 0; next }
+    sec && pol != "" && /^ +[^ ]/ { nm[pol]++; mb[pol] = ($2 ~ /^[(][0-9]+%[)]$/) ? $1 : "" }
+    END {
+        if (!any) exit;
+        dpol = "";
+        for (i = 1; i <= nr && dpol == ""; i++) {
+            r = rs[i];
+            if (ro[r, "src_ip"] != "" || ro[r, "src_port"] != "" || ro[r, "dest_port"] != "" || ro[r, "ipset"] != "") continue;
+            if (ro[r, "proto"] != "" && ro[r, "proto"] != "all") continue;
+            if (ro[r, "family"] == "ipv6") continue;
+            if (ro[r, "dest_ip"] != "" && ro[r, "dest_ip"] != "0.0.0.0/0") continue;
+            dpol = ro[r, "use_policy"];
+        }
+        gw = (dpol != "" && nm[dpol] == 1) ? mb[dpol] : "";
+        if (gw !~ /^[A-Za-z0-9_.-]+$/) gw = "";
+        printf "G%s\n[%s]", gw, js
+    }')
     case "$_mw_out" in
         G*"$BK_NL"*)
             mwan3_active_gw=${_mw_out%%"$BK_NL"*}; mwan3_active_gw=${mwan3_active_gw#G}
@@ -2995,6 +3502,9 @@ sqm_enabled="null"
 sqm_download_kbps="null"
 sqm_upload_kbps="null"
 sqm_dropped="null"
+# The device of the WAN queue the legacy keys describe. The hourly cache keeps
+# it, so the drop counter can be read again on every run.
+sqm_iface=""
 # ECN marks are a per-tin table of `tc -s qdisc`; not parsed here.
 sqm_ecn="null"
 
@@ -3058,6 +3568,7 @@ bk_sqm_flush() {
         sqm_download_kbps="$_wp_dlk"
         sqm_upload_kbps="$_wp_ulk"
         sqm_dropped="$_wp_eg"
+        sqm_iface="$_wp_if"
     fi
 }
 
@@ -3238,8 +3749,7 @@ EOF_CON
 #   33:33:* 01:00:5e:*  IPv6 and IPv4 multicast groups, ff:ff... broadcast
 # One MAC learnt in several VLANs is one device, so the pair mac+dev counts
 # once.
-bk_fdb_counts() {
-    "$1" fdb show br "$2" 2>/dev/null | awk '
+BK_FDB_AWK='
         {
             mac = tolower($1); dev = ""; skip = 0
             for (i = 2; i <= NF; i++) {
@@ -3255,7 +3765,47 @@ bk_fdb_counts() {
             n[dev]++
         }
         END { for (d in n) print d " " n[d] }
-    '
+'
+# The dump takes rtnl, and on DSA an ATU walk over MDIO for every user port.
+# So the counts are kept for 300 s - the bridge's own ageing time: a count is
+# never older than what the FDB itself remembers - under a key of the bridge
+# and every DSA port with its carrier, so a cable pulled or plugged in, a
+# port added or a bridge renamed asks again at once. File: the time, the key,
+# "dev count" lines, "end". The dump is bounded, and one that fails or is
+# cut off leaves the counts unknown (_lp_fdb_ok empty) and writes nothing.
+BK_FDB_CACHE="$BK_PRIVATE_DIR/fdb.cache"
+BK_FDB_TTL_S=300
+bk_fdb_counts() { # BIN BRIDGE KEY -> _lp_counts ("dev count" lines), _lp_fdb_ok
+    _lp_counts=""; _lp_fdb_ok=""; _fc_ts=""; _fc_key=""; _fc_end=""; _fc_body=""
+    if [ -f "$BK_FDB_CACHE" ]; then
+        {
+            IFS= read -r _fc_ts
+            IFS= read -r _fc_key
+            while IFS= read -r _fc_l; do
+                # "dev count", the count digits without a leading zero, and
+                # nothing else: any other line is a cache to make again.
+                case "$_fc_l" in
+                    end) _fc_end=1; break ;;
+                    *" "*" "*|" "*|*" "|*" "*[!0-9]*|*" "0?*) break ;;
+                    *" "*) ;;
+                    *) break ;;
+                esac
+                _fc_body="$_fc_body$_fc_l$BK_NL"
+            done
+        } < "$BK_FDB_CACHE" 2>/dev/null
+    fi
+    case "$_fc_ts" in ''|*[!0-9]*) _fc_ts=0 ;; esac
+    _fc_age=$((now_ts - _fc_ts))
+    if [ "$_fc_end" = 1 ] && [ "$_fc_key" = "$3" ] && [ "$_fc_age" -ge 0 ] && [ "$_fc_age" -lt "$BK_FDB_TTL_S" ]; then
+        _lp_counts=$_fc_body; _lp_fdb_ok=1
+        return 0
+    fi
+    bk_bounded 5 bridge "$BK_BND_OUT" "$1" fdb show br "$2"
+    if [ "$_bb_rc" = 0 ]; then
+        _lp_counts=$(awk "$BK_FDB_AWK" "$BK_BND_OUT"); _lp_fdb_ok=1
+        { printf '%s\n%s\n' "$now_ts" "$3"; [ -n "$_lp_counts" ] && printf '%s\n' "$_lp_counts"; echo end; } > "$BK_FDB_CACHE" 2>/dev/null
+    fi
+    : > "$BK_BND_OUT"
 }
 
 # The wired switch ports, built from the dump bk_lan_caps has just walked
@@ -3278,17 +3828,17 @@ bk_lan_ports() {
     # so a `bridge` that is installed is found here like every other tool.
     command -v bridge >/dev/null 2>&1 || return 0
     _lp_bin=bridge
-    _lp_dsa=0
+    _lp_dsa=0; _lp_key="$BK_LAN_BRIDGE"
     while IFS='|' read -r _lc_d _lc_ty _lc_c _lc_s _lc_cp _lc_ca _lc_du _lc_pc; do
         [ -n "$_lc_d" ] || continue
         case " $_lc_members " in *" $_lc_d "*) ;; *) continue ;; esac
-        [ "$_lc_ty" = dsa ] && _lp_dsa=1
+        [ "$_lc_ty" = dsa ] && { _lp_dsa=1; _lp_key="$_lp_key $_lc_d:${_lc_ca:-x}"; }
     done <<EOF_DSA
 $_lc_recs
 EOF_DSA
     [ "$_lp_dsa" = 1 ] || return 0
 
-    _lp_counts=$(bk_fdb_counts "$_lp_bin" "$BK_LAN_BRIDGE")
+    bk_fdb_counts "$_lp_bin" "$BK_LAN_BRIDGE" "$_lp_key"
     _lp_ports=""; _lp_total=0; _lp_sep=""
     while IFS='|' read -r _lc_d _lc_ty _lc_c _lc_s _lc_cp _lc_ca _lc_du _lc_pc; do
         [ -n "$_lc_d" ] || continue
@@ -3297,15 +3847,20 @@ EOF_DSA
         # bridge members too and are not wired ports.
         [ "$_lc_ty" = dsa ] || continue
         _lp_n=0
-        while read -r _lp_k _lp_v; do
-            [ "$_lp_k" = "$_lc_d" ] || continue
-            # The count is fed into arithmetic below; anything that is not a
-            # number would end the run, and a number is all awk can print.
-            case "$_lp_v" in ''|*[!0-9]*) ;; *) _lp_n="$_lp_v" ;; esac
-        done <<EOF_CNT
+        if [ -n "$_lp_fdb_ok" ]; then
+            while read -r _lp_k _lp_v; do
+                [ "$_lp_k" = "$_lc_d" ] || continue
+                # The count is fed into arithmetic below; anything that is not
+                # a number would end the run, and a number is all awk prints.
+                case "$_lp_v" in ''|*[!0-9]*) ;; *) _lp_n="$_lp_v" ;; esac
+            done <<EOF_CNT
 $_lp_counts
 EOF_CNT
-        _lp_total=$((_lp_total + _lp_n))
+            _lp_total=$((_lp_total + _lp_n))
+        else
+            # The dump failed or was cut off: unknown, not "nobody there".
+            _lp_n=null
+        fi
         _lp_link=false
         [ "$_lc_ca" = true ] && _lp_link=true
         _lp_dq=null
@@ -3334,6 +3889,7 @@ EOF_CD
         _lp_cond="$_lp_cond$_lp_sep{\"dev\":\"$_lp_c\",\"link\":$_lp_cl,\"speed_mbit\":${_lp_cs:-null},\"duplex\":$_lp_dq}"
         _lp_sep=","
     done
+    [ -n "$_lp_fdb_ok" ] || _lp_total=null
     lan_ports_json="{\"bridge\":\"$BK_LAN_BRIDGE\",\"ports\":[$_lp_ports],\"conduits\":[$_lp_cond],\"clients_total\":$_lp_total}"
 }
 
@@ -3366,7 +3922,7 @@ EOF_UBUS_DEV
 fi
 log_debug "LAN porty: most=${lan_port_max:-null} strop=${lan_port_cap:-null} bridge=$BK_LAN_BRIDGE"
 
-wp_ts=""; wp_body=""; wp_sq_en=""; wp_sq_dl=""; wp_sq_ul=""; wp_sq_dr=""; wp_end=""
+wp_ts=""; wp_body=""; wp_sq_en=""; wp_sq_dl=""; wp_sq_ul=""; wp_sq_dr=""; wp_sq_if=""; wp_end=""
 if [ -f "$BK_WAN_PATH_CACHE" ]; then
     {
         IFS= read -r wp_ts
@@ -3375,6 +3931,7 @@ if [ -f "$BK_WAN_PATH_CACHE" ]; then
         IFS= read -r wp_sq_dl
         IFS= read -r wp_sq_ul
         IFS= read -r wp_sq_dr
+        IFS= read -r wp_sq_if
         IFS= read -r wp_end
     } < "$BK_WAN_PATH_CACHE" 2>/dev/null
 fi
@@ -3386,6 +3943,24 @@ if [ "$wp_end" = "end" ] && [ "$wp_age" -ge 0 ] && [ "$wp_age" -lt "$BK_WAN_PATH
     sqm_download_kbps="$wp_sq_dl"
     sqm_upload_kbps="$wp_sq_ul"
     sqm_dropped="$wp_sq_dr"
+    # The drop counter is a counter, and the server charts its increase per
+    # report. Taken from the hourly cache, it stood still for 59 minutes and
+    # then put the whole hour's drops into one minute. So it is read again on
+    # every run (one tc fork, and only on a router that shapes its WAN); the
+    # queue's configuration stays cached. A counter that cannot be read now
+    # is unknown, not the hour-old value.
+    if [ "$wp_sq_en" = "true" ] && [ -n "$wp_sq_if" ]; then
+        sqm_dropped="null"
+        case "$wp_sq_if" in
+            *[!A-Za-z0-9._-]*) ;;
+            *)
+                if command -v tc >/dev/null 2>&1; then
+                    bk_tc_dropped "$wp_sq_if"
+                    [ -n "$_tc_v" ] && sqm_dropped="$_tc_v"
+                fi
+                ;;
+        esac
+    fi
 else
     bk_have_uci=0; command -v uci >/dev/null 2>&1 && bk_have_uci=1
     bk_have_tc=0; command -v tc >/dev/null 2>&1 && bk_have_tc=1
@@ -3404,7 +3979,7 @@ else
     # that offloading really is in the kernel. The ruleset was fetched once
     # for the firewall counters, so this costs no fork.
     wp_flowtable="null"
-    if command -v nft >/dev/null 2>&1; then
+    if command -v nft >/dev/null 2>&1 && [ "$bk_nft_failed" != 1 ]; then
         case "$bk_nft_ft" in
             1) wp_flowtable="true" ;;
             *) wp_flowtable="false" ;;
@@ -3593,9 +4168,15 @@ EOF_SQM
 
     # Written through a temporary name, like the identity cache: a run killed
     # half way must not leave a file whose lines have shifted by one.
-    printf '%s\n' "$now_ts" "$wan_path_json" "$sqm_enabled" "$sqm_download_kbps" \
-        "$sqm_upload_kbps" "$sqm_dropped" "end" \
-        > "$BK_WAN_PATH_CACHE.tmp" 2>/dev/null && mv "$BK_WAN_PATH_CACHE.tmp" "$BK_WAN_PATH_CACHE" 2>/dev/null
+    # A cache of the old seven-line format has "end" where the device now
+    # is, so it is simply measured again once. A ruleset nft could not list
+    # leaves flowtable_active unknown, and that is not kept for an hour: the
+    # next run measures again.
+    if [ "$bk_nft_failed" != 1 ]; then
+        printf '%s\n' "$now_ts" "$wan_path_json" "$sqm_enabled" "$sqm_download_kbps" \
+            "$sqm_upload_kbps" "$sqm_dropped" "$sqm_iface" "end" \
+            > "$BK_WAN_PATH_CACHE.tmp" 2>/dev/null && mv "$BK_WAN_PATH_CACHE.tmp" "$BK_WAN_PATH_CACHE" 2>/dev/null
+    fi
     log_debug "WAN cesta: flow=$wp_flow flowtable=$wp_flowtable steering=$wp_steering/$wp_steer_active ring=$wp_ring crc=$wp_crc overrun=$wp_overrun sfp=$wp_sfp_temp/$wp_sfp_phy sqm=$sqm_enabled"
 fi
 
@@ -3611,6 +4192,10 @@ lte_up="null"
 lte_device="null"
 lte_uptime="null"
 lte_ipv4="null"
+# netifd's protocol of the link and the gateway of its default route: only a
+# DHCP ethernet modem has a HiLink web API, and it sits at that gateway.
+lte_proto=""
+lte_gw=""
 # From the one interface dump above: the usual names first, then any
 # interface whose protocol is a modem one - the uplink does not have to be
 # called "lte" for the backup to count. Five speculative ubus calls a run
@@ -3626,6 +4211,19 @@ if bk_iface_load "lte wwan wwan0 modem lte1" "qmi mbim ncm modemmanager 3g" "wan
     json_get_var _lte_dev l3_device
     [ -z "$_lte_dev" ] && json_get_var _lte_dev device
     [ -n "$_lte_dev" ] && lte_device="$_lte_dev"
+    json_get_var lte_proto proto
+    _lte_rk=""
+    json_get_keys _lte_rk route
+    for _lte_k in $_lte_rk; do
+        json_select route
+        json_select "$_lte_k"
+        _lte_m=""
+        json_get_var _lte_m mask
+        [ "$_lte_m" = "0" ] && json_get_var lte_gw nexthop
+        json_select ..
+        json_select ..
+        [ -n "$lte_gw" ] && break
+    done
     _lte_up_sec=""
     json_get_var _lte_up_sec uptime
     case "$_lte_up_sec" in
@@ -3674,15 +4272,15 @@ if [ -n "$lte_device" ] && [ "$lte_device" != "null" ] && [ -f /proc/net/dev ]; 
                 prev_lte_dev=$(cut -d',' -f2 "$NET_LTE_STATE_FILE" 2>/dev/null)
                 prev_lte_bytes=$(cut -d',' -f3 "$NET_LTE_STATE_FILE" 2>/dev/null)
             fi
-            if [ "$prev_lte_dev" = "$lte_device" ] && [ -n "$prev_lte_ts" ] && [ -n "$prev_lte_bytes" ]; then
-                elapsed_lte=$((now_ts - prev_lte_ts))
+            if [ "$prev_lte_dev" = "$lte_device" ] && [ -n "$bk_mono_s" ] && [ -n "$prev_lte_ts" ] && [ -n "$prev_lte_bytes" ]; then
+                elapsed_lte=$((bk_mono_s - prev_lte_ts))
                 delta_lte=$((lte_bytes - prev_lte_bytes))
                 if [ "$elapsed_lte" -gt 0 ] && [ "$delta_lte" -ge 0 ]; then
                     bk_fdiv "$delta_lte" "$((elapsed_lte * 1024))" 1; net_lte=$_fd
                 fi
             fi
         fi
-        echo "${now_ts},${lte_device},${lte_bytes}" > "$NET_LTE_STATE_FILE" 2>/dev/null || true
+        echo "${bk_mono_s},${lte_device},${lte_bytes}" > "$NET_LTE_STATE_FILE" 2>/dev/null || true
     fi
 fi
 
@@ -4019,7 +4617,7 @@ bk_xml_tag() {
         esac
     done
 }
-# Only the characters of bracket class $1 (0-9, or 0-9.-) of $_xr, as
+# Only the characters of bracket class $1 (0-9) of $_xr, as
 # `sed 's/[^0-9]//g'` left them.
 bk_xml_keep() {
     while :; do
@@ -4185,15 +4783,32 @@ bk_hilink_state() {
 # lte_uptime and lte_ipv4 come from netifd, net_lte from /proc/net/dev above,
 # and the uqmi/mmcli block below does not talk to the web API. What only the
 # modem knows - signal, SIM, operator - is then null.
+#
+# Only a modem that is an ethernet device with DHCP has that API (HiLink).
+# A QMI, MBIM, NCM or 3g link was asked as well (R236): every minute an HTTP
+# request went to .1 of an address in the operator's network, and the log
+# said "HiLink does not answer". A Wi-Fi client uplink ("wwan" in LuCI) is
+# DHCP too, and its .1 is the upstream router: a wireless device - one with
+# the phy80211 link cfg80211 gives every Wi-Fi netdev, which the radio list
+# below reads as well - is no modem. The API is at the gateway of the link's
+# default route; without a route (defaultroute 0 on a backup link) it stays
+# .1 of the address.
 if [ "$LTE_API" = off ]; then
     log_debug "LTE: webove API modemu je vypnute (LTE_API=off), modem se na nic nepta."
+elif [ "$lte_up" = "true" ] && [ "$lte_proto" != "dhcp" ]; then
+    log_debug "LTE: rozhrani ma proto '$lte_proto', webove API (HiLink) ma jen ethernetovy modem s DHCP - modem se na nic nepta."
+elif [ "$lte_up" = "true" ] && [ -e "$BK_SYS/class/net/$lte_device/phy80211" ]; then
+    log_debug "LTE: $lte_device je Wi-Fi klient, ne modem - webove API se nepta."
 elif [ "$lte_up" = "true" ] && [ "$lte_ipv4" != "null" ] && [ -n "$lte_ipv4" ]; then
     # The last octet becomes .1 (`sed 's/\.[0-9]*$/.1/'`) without the two
     # forks; an address that is not plain digits and dots still goes to sed.
-    case "$lte_ipv4" in
-        *[!0-9.]*) lte_api_host=$(echo "$lte_ipv4" | sed 's/\.[0-9]*$/.1/') ;;
-        *.*) lte_api_host=${lte_ipv4%.*}.1 ;;
-        *) lte_api_host=$lte_ipv4 ;;
+    case "$lte_gw" in
+        *[!0-9.]*|'') case "$lte_ipv4" in
+                *[!0-9.]*) lte_api_host=$(echo "$lte_ipv4" | sed 's/\.[0-9]*$/.1/') ;;
+                *.*) lte_api_host=${lte_ipv4%.*}.1 ;;
+                *) lte_api_host=$lte_ipv4 ;;
+            esac ;;
+        *) lte_api_host=$lte_gw ;;
     esac
     bk_hilink_session_load
 
@@ -4255,9 +4870,25 @@ elif [ "$lte_up" = "true" ] && [ "$lte_ipv4" != "null" ] && [ -n "$lte_ipv4" ]; 
         # Hodnoty nesou jednotky primo v textu ("-83dBm", "-6.0dB"), tak se
         # necha jen cislo. Prazdny tag = udaj modem nehlasi -> null.
         # Builtins into $_xr: the $(...) versions cost 8-9 forks a field.
+        # The number and its unit, never a number glued together from the
+        # characters of something else: keeping 0-9 . - from anywhere made
+        # 0x1A2B a 012 and "-95dBm/-97dBm" a -95-97, and either one got the
+        # whole report refused. What is not a JSON number (bk_jnum) is null.
         bk_xml_num() {
-            bk_xml_tag "$lte_sig_xml" "$1"; bk_xml_keep 0-9.-
-            case "$_xr" in ''|-|.|--) _xr=null ;; esac
+            bk_xml_tag "$lte_sig_xml" "$1"
+            _xr=${_xr#"${_xr%%[! ]*}"}; _xr=${_xr%"${_xr##*[! ]}"}
+            # RSSI above the modem's scale reads ">=-51dBm", escaped "&gt;="
+            # in the XML: a bound keeps its number, as it did.
+            case "$_xr" in
+                '&gt;='*|'&lt;='*) _xr=${_xr#?????} ;;
+                '>='*|'<='*) _xr=${_xr#??} ;;
+            esac
+            # The unit after the last digit, one blank before it: dBm or dB,
+            # the two the modem prints; pci and cell_id carry none. Other
+            # letters are no unit, so a bare-hex 1234ABCD is null, not 1234.
+            _xu=${_xr##*[0-9]}
+            case "${_xu# }" in ''|dB|dBm) _xr=${_xr%"$_xu"} ;; *) _xr="" ;; esac
+            bk_jnum "$_xr" || _xr=null
         }
         bk_xml_str() {
             bk_xml_tag "$lte_sig_xml" "$1"
@@ -4311,23 +4942,55 @@ fi
 # Zadna inicializace na null: ta je nahore pred HiLink blokem. Tady se
 # hodnota prepise jen tehdy, kdyz uqmi/mmcli opravdu neco vrati - jinak by
 # router s HiLink modemem a bez techto nastroju o signal prisel.
+#
+# uqmi talks to ONE control device and needs it named (-d); every call
+# without it failed, and --get-network-registration is no uqmi command, so a
+# QMI modem without ModemManager never had a signal or an operator (R107).
+# The device is the one a 'qmi' interface of /etc/config/network names, so
+# an MBIM or AT modem on another cdc-wdm is never asked in a protocol it
+# does not speak. -t bounds each request: uqmi waits for the modem's answer
+# without a limit of its own. The band is not in --get-signal-info.
+#
+# -s prints one flat object, {"type":"lte","rsrp":-88,"snr":8.200000},
+# read here by key like the rest of the agent reads JSON - not with
+# jsonfilter, which no test image carries (X5). bk_flat_json KEY TEXT ->
+# $_fj, the value without quotes, "" when the key is not there.
+bk_flat_json() {
+    _fj=""
+    case "$2" in *"\"$1\":"*) ;; *) return 0 ;; esac
+    _fj=${2#*\"$1\":}
+    _fj=${_fj# }
+    case "$_fj" in
+        \"*) _fj=${_fj#\"}; _fj=${_fj%%\"*} ;;
+        *) _fj=${_fj%%[,\} $BK_TAB$BK_NL]*} ;;
+    esac
+}
 if command -v uqmi >/dev/null 2>&1; then
-    lte_signal=$(uqmi --get-signal-info 2>/dev/null)
-    if [ -n "$lte_signal" ]; then
-        _q=$(echo "$lte_signal" | jsonfilter -e '@.rsrp' 2>/dev/null); [ -n "$_q" ] && lte_rsrp="$_q"
-        _q=$(echo "$lte_signal" | jsonfilter -e '@.rsrq' 2>/dev/null); [ -n "$_q" ] && lte_rsrq="$_q"
+    _qmi_dev=$(uci -q show network 2>/dev/null | awk -F= '
+        $1 ~ /[.]proto$/ && $2 == "'"'qmi'"'" { q[substr($1, 1, length($1) - 6)] = 1 }
+        $1 ~ /[.]device$/ { v = $2; gsub(/'"'"'/, "", v); d[substr($1, 1, length($1) - 7)] = v }
+        END { for (s in q) if (s in d) { print d[s]; exit } }')
+    case "$_qmi_dev" in
+        /dev/*) case "$_qmi_dev" in *[!A-Za-z0-9/_.-]*) _qmi_dev="" ;; esac ;;
+        *) _qmi_dev="" ;;
+    esac
+    if [ -n "$_qmi_dev" ] && [ -c "$_qmi_dev" ]; then
+        lte_signal=$(uqmi -s -t 3000 -d "$_qmi_dev" --get-signal-info 2>/dev/null)
         # uqmi calls it "snr"; the old "sinr" key never existed in its output.
-        _q=$(echo "$lte_signal" | jsonfilter -e '@.snr' 2>/dev/null); [ -n "$_q" ] && lte_sinr="$_q"
-        _q=$(echo "$lte_signal" | jsonfilter -e '@.band' 2>/dev/null); [ -n "$_q" ] && lte_band="$_q"
+        for _q in rsrp:lte_rsrp rsrq:lte_rsrq snr:lte_sinr; do
+            bk_flat_json "${_q%%:*}" "$lte_signal"
+            case "$_fj" in ''|*[!0-9.-]*) ;; *) eval "${_q#*:}=\$_fj" ;; esac
+        done
+        bk_flat_json plmn_description "$(uqmi -s -t 3000 -d "$_qmi_dev" --get-serving-system 2>/dev/null)"
+        [ -n "$_fj" ] && lte_carrier="$_fj"
     fi
-    _q=$(uqmi --get-network-registration 2>/dev/null | jsonfilter -e '@.description' 2>/dev/null)
-    [ -n "$_q" ] && lte_carrier="$_q"
 elif command -v mmcli >/dev/null 2>&1; then
+    # mmcli prints the LTE signal-to-noise ratio as "s/n:", never "sinr".
     mm_out=$(mmcli -m any --signal-get 2>/dev/null)
     if [ -n "$mm_out" ]; then
         _q=$(echo "$mm_out" | grep -i "rsrp" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_rsrp="$_q"
         _q=$(echo "$mm_out" | grep -i "rsrq" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_rsrq="$_q"
-        _q=$(echo "$mm_out" | grep -i "sinr" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_sinr="$_q"
+        _q=$(echo "$mm_out" | grep -i "s/n:" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_sinr="$_q"
     fi
 fi
 # Fallback: Turris/OpenWrt s ModemManager pres ubus, kdyz uqmi/mmcli chybi
@@ -4340,7 +5003,7 @@ if [ "$lte_rsrp" = "null" ] || [ -z "$lte_rsrp" ]; then
             [ -n "$mm_sig" ] && {
                 lte_rsrp=$(echo "$mm_sig" | sed -n 's/.*rsrp:[[:space:]]*\(-\?[0-9.]*\).*/\1/p' | head -1)
                 lte_rsrq=$(echo "$mm_sig" | sed -n 's/.*rsrq:[[:space:]]*\(-\?[0-9.]*\).*/\1/p' | head -1)
-                lte_sinr=$(echo "$mm_sig" | sed -n 's/.*snr:[[:space:]]*\(-\?[0-9.]*\).*/\1/p' | head -1)
+                lte_sinr=$(echo "$mm_sig" | sed -n 's|.*s/n:[[:space:]]*\(-\?[0-9.]*\).*|\1|p' | head -1)
             }
             mm_info=$(mmcli -m "$mm_id" 2>/dev/null)
             [ -n "$mm_info" ] && {
@@ -4367,18 +5030,27 @@ fi
 # once per service - five to seven times a minute - and once more for the
 # error counts) and a single awk pass for all services.
 service_restarts_json="{}"
-bk_log_full=""
-command -v logread >/dev/null 2>&1 && bk_log_full=$(logread 2>/dev/null)
-if [ -n "$bk_log_full" ]; then
+# The ring goes to a file in the private directory, not into the shell (about
+# 1 MB on Turris' syslog-ng), and logread is bounded: logd can stall, and on
+# Turris /var/log may sit on a disk. The file is emptied once log_buf has its
+# lines (below): it holds hostnames and addresses.
+BK_LOG_OUT="$BK_PRIVATE_DIR/logread.out"
+bk_log_have=""; bk_log_hung=""
+if command -v logread >/dev/null 2>&1; then
+    bk_bounded 5 logread "$BK_LOG_OUT" logread
+    [ -s "$BK_LOG_OUT" ] && bk_log_have=1
+    [ "$_bb_rc" -ge 124 ] && bk_log_hung=1
+fi
+if [ -n "$bk_log_have" ]; then
     svc_names=""
     for svc in dnsmasq odhcpd hostapd mwan3 uhttpd nginx wireguard; do
         [ -f "/etc/init.d/$svc" ] && svc_names="$svc_names $svc"
     done
     if [ -n "$svc_names" ]; then
-        service_restarts_json=$(printf '%s\n' "$bk_log_full" | awk -v names="$svc_names" '
+        service_restarts_json=$(awk -v names="$svc_names" '
             BEGIN { n = split(names, s, " "); for (i = 1; i <= n; i++) if (s[i] != "") cnt[s[i]] = 0 }
             { low = tolower($0); if (index(low, "start") == 0) next; for (k in cnt) if (index(low, k) > 0) cnt[k]++ }
-            END { printf "{"; for (i = 1; i <= n; i++) { if (s[i] == "") continue; printf "%s\"%s\": %d", (c++ ? ", " : ""), s[i], cnt[s[i]] } printf "}" }')
+            END { printf "{"; for (i = 1; i <= n; i++) { if (s[i] == "") continue; printf "%s\"%s\": %d", (c++ ? ", " : ""), s[i], cnt[s[i]] } printf "}" }' "$BK_LOG_OUT")
     fi
 fi
 
@@ -4468,13 +5140,16 @@ case "$LOG_LINES_ENABLED" in
         ;;
 esac
 log_buf=""
-if [ -n "$bk_log_full" ]; then
-    log_buf=$(printf '%s\n' "$bk_log_full" | tail -n 500)
+if [ -n "$bk_log_have" ]; then
+    log_buf=$(tail -n 500 "$BK_LOG_OUT")
+    : > "$BK_LOG_OUT"
 fi
-if [ -z "$log_buf" ] && command -v journalctl >/dev/null 2>&1; then
+# A logread that hung is not stood in for: Turris' logread reads the same
+# /var/log/messages, and a tail of it would hang on the same disk unbounded.
+if [ -z "$log_buf" ] && [ -z "$bk_log_hung" ] && command -v journalctl >/dev/null 2>&1; then
     log_buf=$(journalctl --since "24 hours ago" --no-pager -n 500 2>/dev/null)
 fi
-if [ -z "$log_buf" ] && [ -r /var/log/messages ]; then
+if [ -z "$log_buf" ] && [ -z "$bk_log_hung" ] && [ -r /var/log/messages ]; then
     log_buf=$(tail -n 500 /var/log/messages 2>/dev/null)
 fi
 if [ -n "$log_buf" ]; then
@@ -4598,8 +5273,12 @@ if [ -n "$log_buf" ]; then
             }
             if (lt >= 0 && first < 0) first = lt
             low = tolower($0)
-            if (low ~ /<warn>|(^| )warn(ing)?[: ]|daemon\.warn|kern\.warn/) nw++
-            if (low !~ /<err>|(^| )err(or)?[: ]|daemon\.err|kern\.err|critical|fatal|panic/) next
+            # A level after any facility (user, authpriv, local0-7, ...; logd
+            # writes facility.level). Only daemon.* and kern.* were known,
+            # and crit, alert and emerg - worse than err - were no errors at
+            # all. A bare "alert" in a message stays no error.
+            if (low ~ /<warn>|(^| )warn(ing)?[: ]|(^| )(kern|user|mail|daemon|auth|authpriv|syslog|lpr|news|uucp|cron|ftp|local[0-7])\.warn(ing)?( |$)/) nw++
+            if (low !~ /<err>|(^| )err(or)?[: ]|(^| )(kern|user|mail|daemon|auth|authpriv|syslog|lpr|news|uucp|cron|ftp|local[0-7])\.(err|crit|alert|emerg)( |$)|critical|fatal|panic/) next
             ne++
             if (!lines) next
             # The program is the first "name[pid]:" within three fields of the
@@ -4657,10 +5336,12 @@ tailscale_peers_json="null"
 if command -v tailscale >/dev/null 2>&1; then
     ts_json=$(tailscale status --json 2>/dev/null)
     if [ -n "$ts_json" ]; then
-        echo "$ts_json" | grep -q '"BackendState":"Running"' && tailscale_up_json=true || tailscale_up_json=false
-        tailscale_peers_json=$(echo "$ts_json" | grep -c '"TailscaleIPs"')
-        # Self je v JSONu taky - odecist
-        [ "$tailscale_peers_json" -gt 0 ] 2>/dev/null && tailscale_peers_json=$((tailscale_peers_json - 1))
+        # The CLI prints indented JSON, "BackendState": "Running" with a space:
+        # matched without one the state was always false. Peers are the keys
+        # of the Peer map, one "nodekey:...": { line each; counting
+        # TailscaleIPs took in the top-level list and Self's too.
+        echo "$ts_json" | grep -q '"BackendState": *"Running"' && tailscale_up_json=true || tailscale_up_json=false
+        tailscale_peers_json=$(echo "$ts_json" | grep -c '"nodekey:[0-9a-f]*": *{')
     fi
 fi
 
@@ -4679,7 +5360,9 @@ if command -v upsc >/dev/null 2>&1; then
     if [ -n "$ups_name" ]; then
         ups_data=$(upsc "$ups_name" 2>/dev/null)
         ups_st=$(echo "$ups_data" | sed -n 's/^ups.status: //p' | head -1)
-        ups_bat=$(echo "$ups_data" | sed -n 's/^battery.charge: //p' | head -1 | tr -cd '0-9')
+        # A whole percentage, as agent.py sends it: NUT reports "99.5", and
+        # stripping every non-digit made that 995.
+        ups_bat=$(echo "$ups_data" | awk -F': ' '$1 == "battery.charge" && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { printf "%d", $2; exit }')
         [ -n "$ups_st" ] && ups_status_json="\"$ups_st\""
         [ -n "$ups_bat" ] && ups_battery_json="$ups_bat"
     fi
@@ -4766,15 +5449,21 @@ fi
 # rika, jak rychle odpovida INTERNET routeru, ne jak dobre je videt zvenku.
 #
 # Cil: nejdriv WAN brana (odezva prvniho hopu poskytovatele), pri neuspechu
-# verejny resolver. Bere se prumer ze tri paketu; kdyz ping neni nebo
+# verejny resolver. Bere se prumer ze dvou paketu; kdyz ping neni nebo
 # neprojde, zustava null - nulou se to nenahrazuje.
+#
+# Both pings leave through the WAN device (-I), like the wan_internet echo
+# below (R44). The resolver fallback followed the routing table: with the
+# WAN down it went out over the LTE backup, and the chart - and the
+# monitor's response time - showed the backup's latency as the WAN's.
+# Without a WAN device there is no WAN latency to measure: null.
 wan_latency_ms="null"
-if command -v ping >/dev/null 2>&1; then
+if [ -n "$wan_l3_device" ] && command -v ping >/dev/null 2>&1; then
     for lat_target in "$wan_gateway" "1.1.1.1"; do
         [ -z "$lat_target" ] && continue
         # -w caps the whole call: a gateway that drops ICMP (common) used to
         # hold the report for the full 3 x (1 s + 2 s) before the fallback.
-        lat_out=$(ping -c 2 -W 1 -w 3 "$lat_target" 2>/dev/null | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1|p')
+        lat_out=$(ping -I "$wan_l3_device" -c 2 -W 1 -w 3 "$lat_target" 2>/dev/null | sed -n 's|.*= [0-9.]*/\([0-9.]*\)/.*|\1|p')
         if [ -n "$lat_out" ]; then
             wan_latency_ms=$(awk -v v="$lat_out" 'BEGIN { printf "%.1f", v }')
             break
@@ -4961,7 +5650,10 @@ function flush_radio(   i, j, k, t, n, band, g, known, c6, oc_known, c5, akm_kno
         ",\"clients_wpa3\":" (sta_src == "hostapd_cli" ? wpa3 : "null") ",\"clients_8021x\":" (sta_src == "hostapd_cli" ? eap : "null") \
         ",\"busy_pct\":" jn(busy) ",\"busy_other_pct\":" jn(other) ",\"busy_state\":" jq(bstate) "}"
     json = json (json == "" ? "" : ",") out
-    if (clients != "") { total += clients; have_total = 1 }
+    # Only the stations of an access point are clients (R74): a radio in
+    # client mode lists the upstream AP it is joined to, a mesh point its
+    # peers. Their own entries still say how many they see.
+    if (clients != "") { have_total = 1; if (mode == "ap") total += clients }
 }
 BEGIN {
     while ((getline l < prev) > 0) { split(l, q, "|"); p_f[q[1]] = q[2]; p_a[q[1]] = q[3]; p_b[q[1]] = q[4]; p_t[q[1]] = q[5]; p_bss[q[1]] = q[6]; p_ts[q[1]] = q[7] }
@@ -5214,7 +5906,10 @@ bk_running() {
     case "$bk_top_names" in *" $1 "*) return 0 ;; esac
     return 1
 }
-if bk_running kresd || [ -f /etc/config/resolver ]; then
+# /etc/config/resolver is on every Turris, whichever resolver runs: by itself
+# it said "Knot Resolver" on a router running Unbound. It counts with uci
+# naming kresd as the preferred one, or kresd running.
+if bk_running kresd || { [ -f /etc/config/resolver ] && [ "$(uci -q get resolver.common.prefered_resolver 2>/dev/null)" = "kresd" ]; }; then
     dns_engine="Knot Resolver (kresd)"
     res_fwd=$(uci -q get resolver.common.forward_custom 2>/dev/null)
     res_tls=$(uci -q get resolver.common.forward_upstream 2>/dev/null)
@@ -5264,6 +5959,38 @@ elif bk_running dnsmasq; then
     dns_encryption="Nešifrované DNS (UDP/53)"
 elif [ "$dns_active_853" = "1" ]; then
     dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
+fi
+
+# dnsmasq's counters, when dnsmasq is the resolver (R130). They were read
+# from /tmp/dnsmasq.stats, which dnsmasq never writes, so the three keys,
+# their charts and the cache tile were always empty. OpenWrt's dnsmasq
+# answers `ubus call dnsmasq metrics` (24.10 and the snapshot, measured):
+# counters since its start, which the server charts as increases. Answered
+# locally - from the cache or local data - is a hit, and so is a stale
+# answer; a forwarded query is a miss; the total adds the authoritative
+# and the unanswered ones. On a Turris whose DNS is Knot Resolver or
+# Unbound, dnsmasq only hands out DHCP and its zeros would read as no
+# traffic: then nothing is asked.
+if [ "$dns_engine" = "Dnsmasq" ] && command -v ubus >/dev/null 2>&1; then
+    _dm=$(ubus call dnsmasq metrics 2>/dev/null)
+    bk_flat_json dns_queries_forwarded "$_dm"; _dm_fw=$_fj
+    bk_flat_json dns_local_answered "$_dm"; _dm_lo=$_fj
+    bk_flat_json dns_stale_answered "$_dm"; _dm_st=$_fj
+    bk_flat_json dns_auth_answered "$_dm"; _dm_au=$_fj
+    bk_flat_json dns_unanswered "$_dm"; _dm_un=$_fj
+    # The forwarded and the locally answered queries must be there; a
+    # counter this dnsmasq does not have counts 0.
+    _dm_ok=1
+    case "$_dm_fw" in ''|*[!0-9]*) _dm_ok=0 ;; esac
+    case "$_dm_lo" in ''|*[!0-9]*) _dm_ok=0 ;; esac
+    case "$_dm_st" in ''|*[!0-9]*) _dm_st=0 ;; esac
+    case "$_dm_au" in ''|*[!0-9]*) _dm_au=0 ;; esac
+    case "$_dm_un" in ''|*[!0-9]*) _dm_un=0 ;; esac
+    if [ "$_dm_ok" = 1 ]; then
+        dns_cache_hits=$((_dm_lo + _dm_st))
+        dns_cache_misses=$_dm_fw
+        dns_queries=$((_dm_fw + _dm_lo + _dm_st + _dm_au + _dm_un))
+    fi
 fi
 
 if [ -f /tmp/resolv.conf.auto ]; then
@@ -5338,7 +6065,16 @@ else
         _name="$1"; _type="$2"; _proc="$3"; _porthex="$4"; _config="$5"; _portdec="$6"; _desc="$7"
         _conf=0; _evidence=""; _missing=""; _no_hardware=0
         # 1. Process detection
-        if pidof "$_proc" >/dev/null 2>&1; then
+        #
+        # WireGuard runs in the kernel and has no process: its counterpart is
+        # an interface that exists. It was looked for as a process called
+        # "wireguard", which never runs, so it could never be found.
+        _have_proc=1
+        case "$_type" in
+            wireguard) [ -n "$(wg show interfaces 2>/dev/null)" ] || _have_proc=0 ;;
+            *) pidof "$_proc" >/dev/null 2>&1 || _have_proc=0 ;;
+        esac
+        if [ "$_have_proc" = 1 ]; then
             _conf=$((_conf + 30)); _evidence="${_evidence}\"process\","
         else
             _missing="${_missing}\"process\","
@@ -5382,7 +6118,9 @@ else
                 if [ -S /var/run/docker.sock ]; then _active_ok=1; fi
                 ;;
             wireguard)
-                if command -v wg >/dev/null 2>&1 && [ -n "$(wg show all dump 2>/dev/null)" ]; then _active_ok=1; fi
+                # A peer that has completed a handshake: the tunnel is in
+                # use, not only configured.
+                if wg show all latest-handshakes 2>/dev/null | awk '$3 ~ /^[1-9][0-9]*$/ { f = 1 } END { exit !f }'; then _active_ok=1; fi
                 ;;
             wifi)
                 # Rozhoduje hardware, ne bezici proces.
@@ -5437,13 +6175,30 @@ else
     detect_svc "uHTTPd Web UI" "web" "uhttpd" "0050" "/etc/config/uhttpd" 80 "Webový server pro administraci LuCI / Rebuilt"
     detect_svc "Lighttpd Web" "web" "lighttpd" "0050" "/etc/lighttpd/lighttpd.conf" 80 "Lehký webový server pro administraci TurrisOS"
     detect_svc "Mosquitto MQTT" "mqtt" "mosquitto" "075B" "/etc/mosquitto/mosquitto.conf" 1883 "MQTT Message Broker pro IoT zařízení a chytrou domácnost (Home Assistant, senzory)"
-    detect_svc "WireGuard VPN" "vpn" "wireguard" "" "/etc/config/wireguard" 51820 "Šifrovaný VPN tunel pro bezpečné připojení odkudkoliv"
-    detect_svc "OpenVPN" "vpn" "openvpn" "0476" "/etc/config/openvpn" 1194 "SSL/TLS VPN server"
+    # Four detectors could never reach 50 (R106). WireGuard looked for a
+    # process that does not exist and for /etc/config/wireguard, which no
+    # OpenWrt has (the tunnel lives in /etc/config/network); its handshake
+    # check sat under a type nothing called. Its evidence is now the
+    # interface, the proto handler netifd needs for it (wireguard-tools),
+    # its port and a peer's handshake. It names no process, so an imported
+    # agent-side check looks at the port, never at pidof. The port is the
+    # listen_port fixed in /etc/config/network: a WireGuard client listens on
+    # a random port that changes with every start, so none is claimed (0),
+    # and a check of a port that is not bound would be down from the start.
+    _wg_port=$(uci -q show network 2>/dev/null | awk -F"'" '/^network\.[^.=]+\.listen_port=/ { print $2; exit }')
+    case "$_wg_port" in ''|*[!0-9]*) _wg_port="" ;; esac
+    detect_svc "WireGuard VPN" "wireguard" "" "${_wg_port:+port}" "/lib/netifd/proto/wireguard.sh" "$_wg_port" "Šifrovaný VPN tunel pro bezpečné připojení odkudkoliv"
+    detect_svc "OpenVPN" "vpn" "openvpn" "04AA" "/etc/config/openvpn" 1194 "SSL/TLS VPN server"
     detect_svc "AdGuard Home" "dns" "AdGuardHome" "0BB8" "/usr/bin/AdGuardHome" 3000 "Blokování reklam a sledování na úrovni celé sítě"
-    detect_svc "Turris Sentinel / Pakon" "security" "sentinel" "" "/etc/config/sentinel" 0 "Systém detekce kybernetických hrozeb a sběru dat CZ.NIC"
+    # Sentinel runs as sentinel-proxy; no process is called "sentinel".
+    detect_svc "Turris Sentinel / Pakon" "security" "sentinel-proxy" "" "/etc/config/sentinel" 0 "Systém detekce kybernetických hrozeb a sběru dat CZ.NIC"
     detect_svc "Samba SMB File Share" "storage" "smbd" "01BD" "/etc/samba/smb.conf" 445 "Sdílení souborů v lokální síti (NAS / Windows Share)"
     detect_svc "Nginx Web Server" "web" "nginx" "0050" "/etc/nginx/nginx.conf" 80 "Vysoce výkonný webový server a reverzní proxy"
-    detect_svc "Docker Engine" "container" "dockerd" "" "/var/run/docker.sock" 2375 "Kontejnerová platforma pro spouštění aplikací"
+    # Docker's type was "container", so its socket check never ran, and the
+    # socket was tested as the config FILE (-f), which a socket is not. The
+    # config is OpenWrt's /etc/config/dockerd. 2375 is the unencrypted API
+    # that is off by default and was never checked: no port is claimed.
+    detect_svc "Docker Engine" "docker" "dockerd" "" "/etc/config/dockerd" "" "Kontejnerová platforma pro spouštění aplikací"
     detect_svc "PostgreSQL DB" "database" "postgres" "1538" "/etc/postgresql/postgresql.conf" 5432 "Relační databázový systém"
     detect_svc "TeamSpeak 3 Server" "teamspeak" "ts3server" "271B" "/etc/ts3server.ini" 10011 "TeamSpeak 3 hlasový komunikační server"
     detect_svc "Minecraft Server" "minecraft" "java" "63DD" "" 25565 "Minecraft herní server"
@@ -5464,15 +6219,14 @@ fi
 [ -z "$mwan3_active_gw" ] && mwan3_active_gw="null"
 
 # Sanitace všech numerických proměnných
-for var in cpu ram ram_total_mb ram_used_mb ram_available_mb ram_free_mb swap_pct entropy conntrack_pct upgradable_packages wifi_clients_count dhcp_leases_count dhcp_reservations_count dns_queries dns_cache_hits dns_cache_misses fw_accepted fw_dropped fw_rejected net net_ipv4_kbps net_ipv6_kbps hdd disk_io_write btrfs_errors load1 load5 load15 uptime_sec temperature wan_uptime sqm_download_kbps sqm_upload_kbps sqm_dropped sqm_ecn lte_rsrp lte_rsrq lte_sinr wan_reconnect_count wan_last_reconnect installed_packages log_errors_24h log_warnings_24h log_window_secs; do
+for var in cpu ram ram_total_mb ram_used_mb ram_available_mb ram_free_mb swap_pct entropy conntrack_pct upgradable_packages wifi_clients_count dhcp_leases_count dhcp_reservations_count dns_queries dns_cache_hits dns_cache_misses fw_accepted fw_dropped fw_rejected net net_ipv4_kbps net_ipv6_kbps hdd disk_io_write btrfs_errors load1 load5 load15 uptime_sec temperature wan_uptime sqm_download_kbps sqm_upload_kbps sqm_dropped sqm_ecn lte_rsrp lte_rsrq lte_sinr wan_reconnect_count wan_last_reconnect installed_packages log_errors_24h log_warnings_24h log_window_secs \
+        lte_rssi lte_pci lte_cell_id lte_conn_code lte_sim_code lte_service_code lte_sim_status_code lte_sim_pin_left; do
     eval "val=\$$var"
-    # A case pattern instead of `echo | grep` - that was ~45 pipelines a run.
-    _num="${val#-}"
-    case "$_num" in
-        ''|*[!0-9.]*) eval "$var=\"null\"" ;;
-        *[0-9]*) : ;;
-        *) eval "$var=\"null\"" ;;
-    esac
+    # bk_jnum instead of `echo | grep` - that was ~45 pipelines a run. A value
+    # that is no JSON number (007, 1., 1.2.3) is null: one such member made
+    # the server refuse the whole report. The modem's codes come from
+    # bk_xml_keep 0-9, which keeps a leading zero, and are checked only here.
+    bk_jnum "$val" || eval "$var=null"
 done
 
 # TCP Retransmissions & Conntrack Count & Inode Usage for OpenWrt
@@ -5496,7 +6250,11 @@ elif [ -f /proc/net/nf_conntrack ]; then
 fi
 
 inode_usage_json="null"
-inode_usage=$(df -i / 2>/dev/null | tail -n 1 | awk '{print $5}' | tr -d '%')
+# Bounded (C1) like df_root, with builtin parsing (it was 5 forks).
+inode_usage=""
+bk_bounded 5 df_inode "$BK_BND_OUT" df -i /
+while read -r _ _ _ _ _di5 _; do inode_usage=${_di5%\%}; done < "$BK_BND_OUT" 2>/dev/null
+: > "$BK_BND_OUT"
 if [ -n "$inode_usage" ] && [ "$inode_usage" -eq "$inode_usage" ] 2>/dev/null; then
     inode_usage_json="$inode_usage"
 fi
@@ -5607,6 +6365,12 @@ bk_js "$ow_kernel"; _js_ow_kernel=$_jr
 bk_js "$ow_model"; _js_ow_model=$_jr
 bk_js "$ow_board_name"; _js_ow_board_name=$_jr
 _bk_auto_update01=0; [ "$AUTO_UPDATE" = "1" ] && _bk_auto_update01=1
+# What the bounded calls gave up on this run (C1): kind:tag[:name] tokens,
+# [] when nothing. The server shows them as a collection issue.
+collect_errors_json="["; _ce_sep=""
+for _ce in $bk_bnd_errs; do collect_errors_json="$collect_errors_json$_ce_sep\"$_ce\""; _ce_sep=","; done
+collect_errors_json="$collect_errors_json]"
+
 payload=$(cat <<EOF
 {
   "agent_key": "$_js_AGENT_KEY",
@@ -5638,6 +6402,7 @@ payload=$(cat <<EOF
   "wifi_radios": $wifi_radios_json,
   "storage_disks": $storage_disks_json,
   "agent_tools": $agent_tools_json,
+  "collect_errors": $collect_errors_json,
   "interfaces": $interfaces_json,
   "discovered_services": $discovered_services_json,
   "lan_subnet": $_jv_lan_subnet,
@@ -5829,35 +6594,6 @@ if [ "$DRY_RUN" = "1" ]; then
     [ -z "$BK_TEST_RESPONSE" ] && exit 0
 fi
 
-# WW-04: the run has a deadline. cron starts the next run 60 s after this one
-# started, and a run still holding the lock then costs that minute its report
-# ("l"). The POST used to wait up to 20 s whatever the clock said, so a slow
-# run plus a stalled server went over. Its limit now comes from the time left
-# until 58 s after the start (the uptime clock of agent_run_ms), minus 5 s
-# for the name lookup, which uclient-fetch's -T does not bound (5.0-5.5 s
-# measured). Never more than the 20 s it always had, never less than 5 s: a
-# run that is already late still gets a real chance to deliver. The
-# follow-ups after the report (action results, service checks, the update)
-# use what is left, and those that can wait for the next minute are skipped
-# below 12 s. No clock (no uptime to read): the fixed limits, as before.
-BK_RUN_DEADLINE_S=58
-bk_time_left() { # -> _left: whole seconds until the deadline, or empty
-    _left=""
-    bk_uptime_cs
-    if [ -n "$_up_cs" ] && [ -n "$BK_RUN_START_CS" ] && [ "$_up_cs" -ge "$BK_RUN_START_CS" ] 2>/dev/null; then
-        _left=$(( BK_RUN_DEADLINE_S - (_up_cs - BK_RUN_START_CS) / 100 ))
-    fi
-    return 0
-}
-bk_limit() { # LOW HIGH RESERVE -> _lim: _left minus RESERVE, clamped; HIGH without a clock
-    _lim=$2
-    [ -n "$_left" ] || return 0
-    _lim=$((_left - $3))
-    [ "$_lim" -gt "$2" ] && _lim=$2
-    [ "$_lim" -lt "$1" ] && _lim=$1
-    return 0
-}
-
 # W1-B: 0 when version A is newer than version B. Both must be dotted
 # numbers (what AGENT_VERSION always is); anything else in A is no version
 # and is never newer. A part that is missing counts as 0, so 0.2 = 0.2.0.
@@ -6021,7 +6757,9 @@ if [ -n "$BK_TEST_RESPONSE" ]; then
     [ -z "$http_code" ] && http_code="000"
     body=$(sed -n '2,$p' "$BK_TEST_RESPONSE" 2>/dev/null)
 elif command -v curl >/dev/null 2>&1; then
-    response=$(curl -s -m "$bk_post_t" --connect-timeout 5 -w "\n%{http_code}" -X POST -H "Content-Type: application/json" -d "$payload" "$API_URL")
+    bk_post_body "$payload"
+    response=$(curl -s -m "$bk_post_t" --connect-timeout 5 -w "\n%{http_code}" -X POST -H "Content-Type: application/json" "$_cd_opt" "$_cd_val" "$API_URL")
+    rm -f "$BK_POST_BODY"
     # Split in the shell: the code is the last line (-w "\n%{http_code}"),
     # the body everything before it - `echo | tail -n 1` and `echo | head -n
     # -1` were four forks on every report.
@@ -6041,7 +6779,11 @@ elif command -v uclient-fetch >/dev/null 2>&1; then
     # error: ..." only when it is not quiet, and those are exactly what the
     # failure branch below parses. Its stderr goes to the file either way, so
     # nothing reaches the console.
-    if body=$(uclient-fetch -T "$bk_post_t" -O - --post-data="$payload" --header="Content-Type: application/json" "$API_URL" 2>"$uf_err"); then
+    bk_post_body "$payload"
+    _uf_ok=0
+    body=$(uclient-fetch -T "$bk_post_t" -O - "$_pf_arg" --header="Content-Type: application/json" "$API_URL" 2>"$uf_err") && _uf_ok=1
+    rm -f "$BK_POST_BODY"
+    if [ "$_uf_ok" = 1 ]; then
         http_code="200"
     else
         http_code=$(sed -n 's/.*HTTP error \([0-9][0-9]*\).*/\1/p' "$uf_err" | head -n 1)
@@ -6051,13 +6793,117 @@ elif command -v uclient-fetch >/dev/null 2>&1; then
     rm -f "$uf_err"
 elif command -v wget >/dev/null 2>&1; then
     headers_file=$(mktemp /tmp/status-openwrt-wget-hdr.XXXXXX 2>/dev/null || echo "/tmp/status-openwrt-wget-hdr-$$")
-    body=$(wget -T "$bk_post_t" -t "$bk_wget_tries" --post-data="$payload" --header="Content-Type: application/json" --server-response -q -O - "$API_URL" 2>"$headers_file")
+    bk_post_body "$payload"
+    body=$(wget -T "$bk_post_t" -t "$bk_wget_tries" "$_pf_arg" --header="Content-Type: application/json" --server-response -q -O - "$API_URL" 2>"$headers_file")
+    rm -f "$BK_POST_BODY"
     http_code=$(grep -E '^[[:space:]]*HTTP/' "$headers_file" | tail -n 1 | awk '{print $2}')
     rm -f "$headers_file"
 else
     log_message "CHYBA: Neni k dispozici curl, uclient-fetch ani wget. Nelze odeslat data."
     exit 1
 fi
+
+# bk_hmac_sha256 KEY MESSAGE -> $_hm: HMAC-SHA256 (RFC 2104) as 64 hex
+# digits, "" when it cannot be computed. Only busybox applets every OpenWrt
+# has - sha256sum and hexdump - because a stock OpenWrt has no openssl CLI
+# (24.10 and the snapshot, measured), and the openssl call refused every
+# remote action as "Neplatny HMAC podpis" there (R259). The key is in no
+# argv: it reaches hexdump on stdin, and both pads are printf FORMATs, three-
+# digit octal escapes (printf is a builtin; a NUL byte comes out as one). A
+# key longer than the 64-byte block is its own digest first. The test
+# vectors in tests/openwrt-stubs/hmac_vectors.txt are checked against
+# Python's hmac on busybox 1.36 by the e2e.
+bk_hmac_sha256() {
+    _hm=""
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    command -v hexdump >/dev/null 2>&1 || return 1
+    _hk=$(printf '%s' "$1" | hexdump -v -e '1/1 "%02x"')
+    if [ ${#_hk} -gt 128 ]; then
+        _hk=$(printf '%s' "$1" | sha256sum); _hk=${_hk%% *}
+    fi
+    case "$_hk" in *[!0-9a-f]*) return 1 ;; esac
+    _hi=""; _ho=""; _hn=0
+    while [ "$_hn" -lt 64 ]; do
+        _hb=0
+        if [ -n "$_hk" ]; then _hb=$((0x${_hk%"${_hk#??}"})); _hk=${_hk#??}; fi
+        _hx=$((_hb ^ 54)); _hi="$_hi\\$((_hx >> 6))$(((_hx >> 3) & 7))$((_hx & 7))"
+        _hx=$((_hb ^ 92)); _ho="$_ho\\$((_hx >> 6))$(((_hx >> 3) & 7))$((_hx & 7))"
+        _hn=$((_hn + 1))
+    done
+    _hd=$({ printf "$_hi"; printf '%s' "$2"; } | sha256sum); _hd=${_hd%% *}
+    case "$_hd" in *[!0-9a-f]*) return 1 ;; esac
+    [ ${#_hd} -eq 64 ] || return 1
+    _he=""
+    while [ -n "$_hd" ]; do
+        _hx=$((0x${_hd%"${_hd#??}"})); _hd=${_hd#??}
+        _he="$_he\\$((_hx >> 6))$(((_hx >> 3) & 7))$((_hx & 7))"
+    done
+    _hm=$({ printf "$_ho"; printf "$_he"; } | sha256sum); _hm=${_hm%% *}
+    case "$_hm" in *[!0-9a-f]*) _hm=""; return 1 ;; esac
+    [ ${#_hm} -eq 64 ] || { _hm=""; return 1; }
+}
+
+# E3: the members of $payload whose value cannot be JSON, by NAME only - no
+# value leaves the router this way. The heredoc prints one member per line;
+# a string, an object or an array is not looked into. Builtins only. At most
+# ten names, into _hbt_keys as the body of a JSON list.
+bk_suspect_keys() {
+    _hbt_keys=""; _hbt_n=0; _hbt_r=$payload
+    while [ -n "$_hbt_r" ] && [ "$_hbt_n" -lt 10 ]; do
+        case "$_hbt_r" in
+            *"$BK_NL"*) _hbt_l=${_hbt_r%%"$BK_NL"*}; _hbt_r=${_hbt_r#*"$BK_NL"} ;;
+            *) _hbt_l=$_hbt_r; _hbt_r="" ;;
+        esac
+        case "$_hbt_l" in '  "'*'": '*) ;; *) continue ;; esac
+        _hbt_k=${_hbt_l#'  "'}; _hbt_k=${_hbt_k%%'"'*}
+        case "$_hbt_k" in ''|*[!a-z0-9_]*) continue ;; esac
+        _hbt_v=${_hbt_l#*'": '}; _hbt_v=${_hbt_v%,}
+        case "$_hbt_v" in
+            null|true|false|'"'*|'{'*|'['*) continue ;;
+            -*|[0-9]*) bk_jnum "$_hbt_v" && continue ;;
+        esac
+        _hbt_keys="$_hbt_keys${_hbt_keys:+,}\"$_hbt_k\""
+        _hbt_n=$((_hbt_n + 1))
+    done
+}
+# E3: the server answered and refused this minute's report whole. The router
+# is up and the server reachable, yet without a word the router would look
+# switched off once the offline timeout passed. One small POST of a fixed
+# shape says so: who, which version, the uptime, why. It carries no metric -
+# the minute stays a gap, which the server shows as an unreadable report -
+# and its answer is not read: no update offer, no action and no
+# acknowledgement rides on it, and it changes neither the probation nor the
+# skip counters, which belong to the refused report. A server without the
+# handler would take it for a report of nulls, so the server goes first.
+# Sets _hbt_note for the run's one log line.
+bk_heartbeat() { # HTTP_CODE of the refused report
+    _hbt_note=""; _hbt_keys=""
+    [ -n "$AGENT_KEY" ] || return 0
+    [ "$1" = 400 ] && bk_suspect_keys
+    bk_js "$AGENT_KEY"
+    _hbt_json="{\"agent_key\":\"$_jr\",\"agent_type\":\"openwrt\",\"version\":\"$AGENT_VERSION\",\"uptime\":$uptime_sec,\"payload_rejected\":true,\"rejected_http\":$1,\"payload_len\":${#payload},\"suspect_keys\":[$_hbt_keys]}"
+    if [ -n "$BK_TEST_RESPONSE" ]; then
+        # Response seam: written next to the canned answer, nothing is POSTed.
+        printf '%s\n' "$_hbt_json" > "$BK_TEST_RESPONSE.heartbeat" 2>/dev/null
+        _hbt_note="; zivotni signal zapsan"
+    else
+        # Bounded like an action's result, and through the same body file.
+        bk_time_left; bk_limit 3 10 2
+        bk_post_body "$_hbt_json"
+        _hbt_ok=0
+        if command -v curl >/dev/null 2>&1; then
+            curl -fs -m "$_lim" --connect-timeout 5 -o /dev/null -X POST -H "Content-Type: application/json" "$_cd_opt" "$_cd_val" "$API_URL" >/dev/null 2>&1 && _hbt_ok=1
+        elif command -v uclient-fetch >/dev/null 2>&1; then
+            uclient-fetch -q -T "$_lim" -O /dev/null "$_pf_arg" --header="Content-Type: application/json" "$API_URL" >/dev/null 2>&1 && _hbt_ok=1
+        elif command -v wget >/dev/null 2>&1; then
+            wget -T "$_lim" -t 1 "$_pf_arg" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1 && _hbt_ok=1
+        fi
+        rm -f "$BK_POST_BODY"
+        if [ "$_hbt_ok" = 1 ]; then _hbt_note="; zivotni signal prijat"; else _hbt_note="; zivotni signal neprijat"; fi
+    fi
+    [ -n "$_hbt_keys" ] && _hbt_note="$_hbt_note (podezrele klice: $_hbt_keys)"
+    return 0
+}
 
 if [ "$http_code" = "200" ]; then
     log_debug "OK: Statistiky uspesne odeslany."
@@ -6158,13 +7004,15 @@ if [ "$http_code" = "200" ]; then
         # WW-04: bounded by the deadline, never skipped - the action has
         # already run, and without its result it stays "sent" for ever.
         bk_time_left; bk_limit 3 10 2
+        bk_post_body "$ar_payload"
         if command -v curl >/dev/null 2>&1; then
-            curl -s -m "$_lim" -X POST -H "Content-Type: application/json" -d "$ar_payload" "$API_URL" >/dev/null 2>&1
+            curl -s -m "$_lim" -X POST -H "Content-Type: application/json" "$_cd_opt" "$_cd_val" "$API_URL" >/dev/null 2>&1
         elif command -v uclient-fetch >/dev/null 2>&1; then
-            uclient-fetch -q -T "$_lim" -O /dev/null --post-data="$ar_payload" --header="Content-Type: application/json" "$API_URL" >/dev/null 2>&1
+            uclient-fetch -q -T "$_lim" -O /dev/null "$_pf_arg" --header="Content-Type: application/json" "$API_URL" >/dev/null 2>&1
         elif command -v wget >/dev/null 2>&1; then
-            wget -T "$_lim" --post-data="$ar_payload" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
+            wget -T "$_lim" "$_pf_arg" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
         fi
+        rm -f "$BK_POST_BODY"
     }
 
     # --- Spracovani vzdalenych akci (Remote Actions) ---
@@ -6273,51 +7121,86 @@ if [ "$http_code" = "200" ]; then
             if [ $time_diff -le 30 ]; then
                 calc_str="action=${act_type}|ts=${act_ts}|nonce=${act_nonce}"
                 calc_sig=""
-                if command -v openssl >/dev/null 2>&1; then
-                    calc_sig=$(printf '%s' "$calc_str" | openssl dgst -sha256 -hmac "$AGENT_KEY" 2>/dev/null | awk '{print $NF}')
-                fi
-                
+                bk_hmac_sha256 "$AGENT_KEY" "$calc_str" && calc_sig=$_hm
+
                 act_refused=""
                 # The gate only ever sees a verified signature: an unsigned
                 # answer learns nothing about the list and burns no nonce.
                 if [ -n "$calc_sig" ] && [ "$calc_sig" = "$act_sig" ]; then
                     bk_action_gate
                 fi
-                if [ -n "$act_refused" ]; then
+                if [ -z "$calc_sig" ]; then
+                    # Fail closed, and say so: no signature computed is no
+                    # verdict on the server's one, and no nonce is burnt.
+                    log_message "VAROVANI: Vzdalenou akci $act_type (ID: $act_id) nelze overit - sha256sum nebo hexdump chybi nebo nefunguje."
+                    send_action_result "$act_id" "failed" "Podpis nelze overit: sha256sum nebo hexdump na routeru chybi nebo nefunguje"
+                elif [ -n "$act_refused" ]; then
                     log_message "VAROVANI: Odmitnuta vzdalena akce $act_type (ID: $act_id): $act_refused"
                     send_action_result "$act_id" "failed" "Odmitnuto: $act_refused"
-                elif [ -n "$calc_sig" ] && [ "$calc_sig" = "$act_sig" ]; then
+                elif [ "$calc_sig" = "$act_sig" ]; then
                     log_message "Aktivovana bezpecna vzdalena akce: $act_type (ID: $act_id)"
+                    # Every command's exit status decides the answer (R43).
+                    # It was "executed" with a success text whatever happened:
+                    # restart_wireguard on a router without wg0 reported
+                    # "WireGuard (wg0) restartovan", reconnect_pppoe on a DHCP
+                    # line "PPPoE znovu pripojeno". Success says "vyzadan(o)":
+                    # netifd took the request, the link itself comes up later
+                    # and the next report shows it. ifup always follows an
+                    # ifdown, failed or not, so a link is never left down by
+                    # the action itself. ifup and ifdown print "Interface X
+                    # not found" and exit 0 for an interface netifd does not
+                    # know (OpenWrt 24.10 and the snapshot, measured), so
+                    # netifd is asked first, with the same `ubus -S list`.
                     case "$act_type" in
-                        restart_wan)
-                            /sbin/ifdown wan >/dev/null 2>&1 || true
-                            sleep 2
-                            /sbin/ifup wan >/dev/null 2>&1 || true
-                            send_action_result "$act_id" "executed" "WAN restartovano"
-                            ;;
-                        restart_wireguard)
-                            /sbin/ifdown wg0 >/dev/null 2>&1 || true
-                            sleep 1
-                            /sbin/ifup wg0 >/dev/null 2>&1 || true
-                            send_action_result "$act_id" "executed" "WireGuard (wg0) restartovan"
+                        restart_wan|restart_wireguard|reconnect_pppoe)
+                            _act_if=wan; _act_wait=2; _act_ok="Restart WAN vyzadan (ifdown + ifup wan)"
+                            case "$act_type" in
+                                restart_wireguard) _act_if=wg0; _act_wait=1; _act_ok="Restart WireGuard (wg0) vyzadan" ;;
+                                reconnect_pppoe) _act_wait=3; _act_ok="Nove PPPoE spojeni vyzadano" ;;
+                            esac
+                            if [ "$act_type" = reconnect_pppoe ] && [ "$wan_proto" != pppoe ]; then
+                                send_action_result "$act_id" "failed" "WAN nema proto pppoe (ma '${wan_proto:-zadne}'), nic se nedelo"
+                            elif ! ubus -S list "network.interface.$_act_if" >/dev/null 2>&1; then
+                                send_action_result "$act_id" "failed" "Rozhrani $_act_if netifd nezna, nic se nedelo"
+                            else
+                                _act_rc1=0; _act_rc2=0
+                                /sbin/ifdown "$_act_if" >/dev/null 2>&1 || _act_rc1=$?
+                                sleep "$_act_wait"
+                                /sbin/ifup "$_act_if" >/dev/null 2>&1 || _act_rc2=$?
+                                if [ "$_act_rc1" = 0 ] && [ "$_act_rc2" = 0 ]; then
+                                    send_action_result "$act_id" "executed" "$_act_ok"
+                                else
+                                    log_message "VAROVANI: $act_type selhal: ifdown $_act_if rc=$_act_rc1, ifup $_act_if rc=$_act_rc2"
+                                    send_action_result "$act_id" "failed" "Selhalo: ifdown $_act_if rc=$_act_rc1, ifup $_act_if rc=$_act_rc2"
+                                fi
+                            fi
                             ;;
                         renew_dhcp)
-                            ubus call network.interface.wan renew >/dev/null 2>&1 || true
-                            send_action_result "$act_id" "executed" "DHCP najem na WAN obnoven"
-                            ;;
-                        reconnect_pppoe)
-                            /sbin/ifdown wan >/dev/null 2>&1 || true
-                            sleep 3
-                            /sbin/ifup wan >/dev/null 2>&1 || true
-                            send_action_result "$act_id" "executed" "PPPoE znovu pripojeno"
+                            if [ "$wan_proto" != dhcp ]; then
+                                send_action_result "$act_id" "failed" "WAN nema proto dhcp (ma '${wan_proto:-zadne}'), nic se nedelo"
+                            else
+                                _act_rc1=0
+                                ubus call network.interface.wan renew >/dev/null 2>&1 || _act_rc1=$?
+                                if [ "$_act_rc1" = 0 ]; then
+                                    send_action_result "$act_id" "executed" "Obnoveni DHCP najmu na WAN vyzadano"
+                                else
+                                    send_action_result "$act_id" "failed" "Selhalo: ubus renew rc=$_act_rc1"
+                                fi
+                            fi
                             ;;
                         restart_service)
                             # svc_name was read and checked by bk_action_gate.
                             # -f as well as -x: a directory passes -x.
                             if [ -n "$svc_name" ] && [ -f "/etc/init.d/$svc_name" ] && [ -x "/etc/init.d/$svc_name" ]; then
-                                /etc/init.d/"$svc_name" restart >/dev/null 2>&1 || true
-                                log_message "Restartovana sluzba: $svc_name"
-                                send_action_result "$act_id" "executed" "Sluzba '$svc_name' restartovana"
+                                _act_rc1=0
+                                /etc/init.d/"$svc_name" restart >/dev/null 2>&1 || _act_rc1=$?
+                                if [ "$_act_rc1" = 0 ]; then
+                                    log_message "Restartovana sluzba: $svc_name"
+                                    send_action_result "$act_id" "executed" "Restart sluzby '$svc_name' vyzadan"
+                                else
+                                    log_message "VAROVANI: Restart sluzby $svc_name skoncil chybou (rc=$_act_rc1)."
+                                    send_action_result "$act_id" "failed" "Restart sluzby '$svc_name' skoncil chybou (rc=$_act_rc1)"
+                                fi
                             else
                                 log_message "VAROVANI: Sluzba '$svc_name' nenalezena nebo neni spustitelna."
                                 send_action_result "$act_id" "failed" "Sluzba '$svc_name' nenalezena nebo neni spustitelna"
@@ -6327,7 +7210,7 @@ if [ "$http_code" = "200" ]; then
                             log_message "PROVADIM REBOOT ROUTERU DLE PODEPSANEHO POKYNU..."
                             # Potvrzeni musi odejit PRED rebootem - jakmile /sbin/reboot
                             # ukonci proces, uz se nic dalsiho neprovede.
-                            send_action_result "$act_id" "executed" "Router se restartuje"
+                            send_action_result "$act_id" "executed" "Reboot routeru vyzadan"
                             /sbin/reboot >/dev/null 2>&1 || true
                             ;;
                         *)
@@ -6406,12 +7289,16 @@ if [ "$http_code" = "200" ]; then
             bk_time_left; bk_limit 3 10 2
             if [ -n "$BK_TEST_RESPONSE" ]; then
                 : # response seam: a dry run never POSTs
-            elif command -v curl >/dev/null 2>&1; then
-                curl -s -m "$_lim" -X POST -H "Content-Type: application/json" -d "$sc_payload" "$API_URL" >/dev/null 2>&1
-            elif command -v uclient-fetch >/dev/null 2>&1; then
-                uclient-fetch -q -T "$_lim" -O /dev/null --post-data="$sc_payload" --header="Content-Type: application/json" "$API_URL" >/dev/null 2>&1
-            elif command -v wget >/dev/null 2>&1; then
-                wget -T "$_lim" --post-data="$sc_payload" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
+            else
+                bk_post_body "$sc_payload"
+                if command -v curl >/dev/null 2>&1; then
+                    curl -s -m "$_lim" -X POST -H "Content-Type: application/json" "$_cd_opt" "$_cd_val" "$API_URL" >/dev/null 2>&1
+                elif command -v uclient-fetch >/dev/null 2>&1; then
+                    uclient-fetch -q -T "$_lim" -O /dev/null "$_pf_arg" --header="Content-Type: application/json" "$API_URL" >/dev/null 2>&1
+                elif command -v wget >/dev/null 2>&1; then
+                    wget -T "$_lim" "$_pf_arg" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
+                fi
+                rm -f "$BK_POST_BODY"
             fi
             log_debug "Odeslany vysledky agent-side kontrol sluzeb."
         fi
@@ -6545,7 +7432,6 @@ if [ "$http_code" = "200" ]; then
 
     log_debug "Hotovo."
 else
-    log_message "CHYBA: Odeslani selhalo (HTTP $http_code). Odpoved: $body"
     bk_keep_last_payload
     [ -f "$BK_UPD_PROBATION" ] && bk_upd_refused "$http_code"
     # G42: this minute produced no stored report either. Counted here and
@@ -6554,6 +7440,12 @@ else
     # run holds the lock and has the counters in hand, so no line has to be
     # written and read back.
     runs_skipped_post=$((runs_skipped_post + 1)); bk_sk_cap; bk_sk_save
+    # E3: once the state above is safe, and only for a refusal of the report
+    # itself - a 401/403 would refuse the heartbeat too, a 000 or a 5xx is the
+    # server's own trouble. Its outcome joins the one log line.
+    _hbt_note=""
+    bk_refused_code "$http_code" && bk_heartbeat "$http_code"
+    log_message "CHYBA: Odeslani selhalo (HTTP $http_code)$_hbt_note. Odpoved: $body"
     exit 1
 fi
 # W1-B: the end mark. The self-update of every later version takes a file
@@ -6561,4 +7453,4 @@ fi
 # download cut short, or a file of another version, stops there. It stays
 # the last line and changes together with AGENT_VERSION (the e2e harness
 # checks both).
-# bk-agent-end 0.1.13
+# bk-agent-end 0.1.15

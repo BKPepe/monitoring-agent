@@ -19,7 +19,7 @@
 # Then, on a clean private directory, the scenario runs - wpppoe and wwalk1..5
 # (one branch of the WAN walk each), wsmart, wlock, wspeed*/wack* (where the
 # speedtest results come from and what a 200 really acknowledges), wupl1..7
-# (which uplink carried a speedtest), wpath1..12 (the path the packets take,
+# (which uplink carried a speedtest), wpath1..13 (the path the packets take,
 # the port's MIB split and the SFP module), wfw1..3 (what "the firewall is up"
 # is read from), wdns1/wdns3 (the DNS probe's exit status), wrun1..7 (the
 # run's own clock and the runs that produced no report) and wlog1..9 (the
@@ -28,9 +28,15 @@
 # wupd1..11 with wprob1..7, wconf0..2, wlim0..1 and wreb0..5 (the self-update:
 # swap, end mark, self-check, direction, probation, rollback, a reboot in the
 # probation), wcron0/wcron (a cron PATH without sbin), wlte1..2 (LTE_API),
-# whl1..5, wlogin1..2, wnoplmn1..2, wcut1..2 and wdead (the modem's session,
-# what is cached of its answers), wst1..3 (the modem's answer changing, in
-# syslog) - and the hardening runs (runs-g28.sh, remote actions w19_1..18).
+# wcfg1..5 with wcfgu (the cfg's integers are decimal and clamped), whl1..5,
+# wlogin1..2, wnoplmn1..2, wcut1..2 and wdead (the modem's session, what is
+# cached of its answers), wnum1 with wjnum (a value that is no JSON number is
+# null), wst1..3 (the modem's answer changing, in syslog), wreg1 (the file
+# --register sends its token from), wbnd1..10 with wbndl (a tool that
+# hangs: killed, skipped once, abandoned while the kernel holds it),
+# wrej1..6 (a refused report and the heartbeat after it), wfdb0..6 (the
+# forwarding database every 5 minutes) - and the hardening runs
+# (runs-g28.sh, remote actions w19_1..18).
 set -e
 mkdir -p /usr/share/libubox /etc/config /etc/init.d /root/agent /work/out
 
@@ -334,6 +340,31 @@ STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.sh --dry-run > $OUT/wa
 # A test running right now writes no file yet: only pidof can see it.
 pl wactive
 BK_STUB_TEST_RUNNING=1 sh agent_openwrt.sh --dry-run > $OUT/wactive.json 2> $OUT/wactive.err
+# A file the server never confirms - a run that failed has no speeds and is
+# never sent - must not hold speedtest_active up for good (R198). wstk1 has
+# no previous run to compare with: true once. wstk2, a minute later, lists
+# nothing new: false. wstk3 finds a new result: true.
+fresh
+speed_file /srv/speedstuck "2026-09-21T00:00:00+02:00" <<'M'
+{"timestamp":"2026-09-21T00:00:00.000000000+02:00","error":"connection reset by peer"}
+M
+cp /tmp/fakeroot/proc/uptime /tmp/wstk-uptime.save
+bump_uptime() {
+    read -r _su _si < /tmp/fakeroot/proc/uptime
+    awk -v u="$_su" -v i="$_si" 'BEGIN { printf "%.2f %.2f\n", u + 60, i }' > /tmp/fakeroot/proc/uptime
+}
+pl wstk1
+BK_STUB_SPEED_DIR=/srv/speedstuck sh agent_openwrt.sh --dry-run > $OUT/wstk1.json 2> $OUT/wstk1.err
+bump_uptime
+pl wstk2
+BK_STUB_SPEED_DIR=/srv/speedstuck sh agent_openwrt.sh --dry-run > $OUT/wstk2.json 2> $OUT/wstk2.err
+speed_file /srv/speedstuck "2026-09-21T00:05:00+02:00" <<'M'
+[{"timestamp":"2026-09-21T00:05:00.000000000+02:00","server":{"name":"Brno"},"bytes_sent":1000,"bytes_received":2000,"ping":4.0,"jitter":0.5,"upload":50.5,"download":100.25}]
+M
+bump_uptime
+pl wstk3
+BK_STUB_SPEED_DIR=/srv/speedstuck sh agent_openwrt.sh --dry-run > $OUT/wstk3.json 2> $OUT/wstk3.err
+cp /tmp/wstk-uptime.save /tmp/fakeroot/proc/uptime
 
 # --- wupl1..wupl7: which uplink carried a speedtest (0.1.11) ----------------
 # The Turris cron test is not bound to the WAN and follows the default route,
@@ -398,8 +429,19 @@ done; done
 # for an hour and a second run would only read the cache back.
 stub_on ethtool
 fresh
+echo "# wpath1" >> $OUT/ping_calls.log
 pl wpath1
 BK_STUB_WAN=eth2 sh agent_openwrt.sh --dry-run > $OUT/wpath1.json 2> $OUT/wpath1.err
+echo "# end" >> $OUT/ping_calls.log
+# The next run reads wpath1's hourly cache, but the drop counter is a counter
+# and is read again (R42): it moved from 12 to 99. Then tc is gone, and the
+# counter is unknown rather than the cached 12.
+pl wpath1b
+BK_STUB_WAN=eth2 BK_STUB_TC_DROPPED=99 sh agent_openwrt.sh --dry-run > $OUT/wpath1b.json 2> $OUT/wpath1b.err
+stub_off tc
+pl wpath1c
+BK_STUB_WAN=eth2 sh agent_openwrt.sh --dry-run > $OUT/wpath1c.json 2> $OUT/wpath1c.err
+stub_on tc
 fresh
 # A driver whose MIB carries neither counter name: null, never 0.
 pl wpath2
@@ -478,6 +520,16 @@ BK_STUB_WAN=eth2 sh agent_openwrt.sh --dry-run > $OUT/wpath12.json 2> $OUT/wpath
 rm -rf /tmp/fakeroot/sys/class/hwmon/hwmon99
 stub_off ethtool
 fresh
+# wpath13: zero-padded readings of the one module. A bare 049000 is no JSON
+# number and the server refused the whole report for it; each file that holds
+# one is null on its own, while the plain values next to it - 0 included -
+# are still sent. Read without ethtool, as wpath4 shows the module is.
+echo 049000 > "$_sfp/temp1_input"; printf '%s\n' -075000 > "$_sfp/temp1_crit"
+echo 0350 > "$_sfp/power2_input"; echo 50 > "$_sfp/power2_min"; echo 0 > "$_sfp/power2_lcrit"
+BK_STUB_WAN=eth2 sh agent_openwrt.sh --dry-run > $OUT/wpath13.json 2> $OUT/wpath13.err
+echo 49000 > "$_sfp/temp1_input"; echo 75000 > "$_sfp/temp1_crit"
+rm -f "$_sfp/power2_input" "$_sfp/power2_min" "$_sfp/power2_lcrit"
+fresh
 
 # --- wport1..wport3: the wired switch ports ---------------------------------
 # The payload runs already carry the owner's switch (lan0 3 devices, lan1 1
@@ -503,6 +555,43 @@ pl wport3
 ( export BK_STUB_NO_WAN=1; sh agent_openwrt.sh --dry-run > $OUT/wport3.json 2> $OUT/wport3.err )
 fresh
 
+# --- wfdb0..wfdb6: the forwarding database every 5 minutes (C3) ---------------
+# The counts are kept for the FDB's own ageing time, 300 s, under a key of the
+# bridge and every DSA port with its carrier. bridge_calls.log says, per run,
+# whether `bridge` was asked again:
+#   wfdb0   a run that fills the cache
+#   wfdb1   the same switch a moment later: not asked, the same counts
+#   wfdb2   both gigabit cables out, so a carrier in the key changed: asked,
+#           and the ports are wpath7's
+#   wfdb3   wfdb0's cache, 301 s old: asked
+#   wfdb4   wfdb0's cache under another key: asked
+#   wfdb5   wfdb0's cache with a damaged count line: asked
+#   wfdb6   the dump fails: every count and the total are null, not 0, and
+#           no cache is written
+fdb() { # TAG [VAR=VALUE...]: one dry run; its fdb.cache is filed under TAG
+    _ft=$1; shift
+    echo "# $_ft" >> $OUT/bridge_calls.log
+    pl "$_ft"
+    env "$@" sh agent_openwrt.sh --dry-run > "$OUT/$_ft.json" 2> "$OUT/$_ft.err" || true
+    cp "$PRIV/fdb.cache" "$OUT/${_ft}_fdb.cache" 2>/dev/null || echo none > "$OUT/${_ft}_fdb.cache"
+}
+reseed() { # SED-SCRIPT: wfdb0's cache, changed, as the private one
+    sed "$1" "$OUT/wfdb0_fdb.cache" > "$PRIV/fdb.cache"
+}
+fdb wfdb0
+fdb wfdb1
+fdb wfdb2 BK_STUB_UBUS_DEV=lan1only
+reseed "1s/.*/$(( $(date +%s) - 301 ))/"
+fdb wfdb3
+reseed '2s/.*/br-lan x/'
+fdb wfdb4
+reseed 's/^lan0 .*/lan0 1+/'
+fdb wfdb5
+rm -f "$PRIV/fdb.cache"
+fdb wfdb6 BK_STUB_FDB=fail
+echo "# end" >> $OUT/bridge_calls.log
+fresh
+
 # --- wfw1..wfw3: what "the firewall is up" is read from (G20) ---------------
 # fw4 loads ONE table, `inet fw4`, and loads it whole. A kernel holding
 # somebody else's table, a kernel holding nothing, and a router without nft
@@ -515,6 +604,115 @@ fresh
 pl wfw2
 BK_STUB_NFT=empty sh agent_openwrt.sh --dry-run > $OUT/wfw2.json 2> $OUT/wfw2.err
 fresh
+# nft that cannot ask the kernel is no answer either (R243): an empty list
+# from a failed nft read as "the rules are not loaded", three times an alert.
+# Its calls go to a log of their own: the count of "list ruleset" calls is a
+# check about the other runs.
+mv $OUT/nft_calls.log $OUT/nft_calls.keep 2>/dev/null || true
+pl wfw4
+BK_STUB_NFT=fail sh agent_openwrt.sh --dry-run > $OUT/wfw4.json 2> $OUT/wfw4.err
+mv $OUT/nft_calls.log $OUT/wfw4_nft_calls.log 2>/dev/null || true
+mv $OUT/nft_calls.keep $OUT/nft_calls.log 2>/dev/null || true
+fresh
+# The rates are timed by the kernel's uptime (R244): between these two runs
+# NTP stepped the clock back by a day while the router ran 60 s - the wall
+# clock would give a negative interval and no rate at all.
+cp /tmp/fakeroot/proc/uptime /tmp/wclk-uptime.save
+pl wclk1
+BK_STUB_DATE_S=1790086400 sh agent_openwrt.sh --dry-run > $OUT/wclk1.json 2> $OUT/wclk1.err
+read -r _wu _wi < /tmp/fakeroot/proc/uptime
+awk -v u="$_wu" -v i="$_wi" 'BEGIN { printf "%.2f %.2f\n", u + 60, i }' > /tmp/fakeroot/proc/uptime
+pl wclk2
+BK_STUB_DATE_S=1790000000 sh agent_openwrt.sh --dry-run > $OUT/wclk2.json 2> $OUT/wclk2.err
+cp /tmp/wclk-uptime.save /tmp/fakeroot/proc/uptime
+fresh
+# Tailscale up with two peers (R41): "BackendState": "Running" has a space
+# after the colon, and TailscaleIPs is also at the top and in Self.
+pl wts1
+BK_STUB_TAILSCALE=up sh agent_openwrt.sh --dry-run > $OUT/wts1.json 2> $OUT/wts1.err
+fresh
+# A Turris has /etc/config/resolver whichever resolver it runs (R75): here
+# Unbound, chosen in uci and running.
+# No top for this run, so the agent asks pidof, whose stub says unbound runs.
+mkdir -p /etc/config /tmp/notop && : > /etc/config/resolver
+printf '#!/bin/sh\nexit 1\n' > /tmp/notop/top && chmod +x /tmp/notop/top
+pl wdnsu
+PATH="/tmp/notop:$PATH" BK_STUB_PIDOF_RUNNING=unbound BK_STUB_RESOLVER=unbound \
+    sh agent_openwrt.sh --dry-run > $OUT/wdnsu.json 2> $OUT/wdnsu.err
+rm -rf /etc/config/resolver /tmp/notop
+fresh
+# dnsmasq as the resolver: its counters come from ubus (R130). Without top
+# the agent asks pidof, whose stub says dnsmasq runs.
+mkdir -p /tmp/notop
+printf '#!/bin/sh\nexit 1\n' > /tmp/notop/top && chmod +x /tmp/notop/top
+pl wdnsm
+PATH="/tmp/notop:$PATH" BK_STUB_PIDOF_RUNNING=dnsmasq sh agent_openwrt.sh --dry-run > $OUT/wdnsm.json 2> $OUT/wdnsm.err
+rm -rf /tmp/notop
+fresh
+# Process memory is the resident set, never VSZ (R258). busybox top up to
+# 1.36 prints only VSZ: a real process gets a VSZ of 999m in a shadow top,
+# and its ram_mb must be the VmRSS of /proc/PID/status. PID 999999 is gone
+# by the time the agent looks: unknown memory, so CPU list only. procps top
+# prints RES, which is used as it is.
+sleep 600 &
+_rss_pid=$!
+mkdir -p /tmp/rsstop
+cat > /tmp/rsstop/top <<EOT
+#!/bin/sh
+cat <<'EOP'
+Mem: 100000K used, 400000K free, 0K shrd, 0K buff, 50000K cached
+CPU:   5% usr   2% sys   0% nic  93% idle   0% io   0% irq   0% sirq
+Load average: 0.10 0.20 0.30 1/80 1234
+  PID  PPID USER     STAT   VSZ %VSZ CPU %CPU COMMAND
+$_rss_pid     1 root     S     999m 200%   0  50% /usr/bin/AdGuardHome -c /etc/adguardhome.yaml
+999999     1 root     S    1024m 205%   0  40% /usr/bin/gone
+EOP
+EOT
+chmod +x /tmp/rsstop/top
+pl wrss1
+PATH="/tmp/rsstop:$PATH" sh agent_openwrt.sh --dry-run > $OUT/wrss1.json 2> $OUT/wrss1.err
+# The resident set the agent must have read, taken after its run: straight
+# after the fork the process can still be in its setup (152 kB against the
+# 1,880 kB it settles at, seen under load).
+awk '/^VmRSS:/ { print $2 }' "/proc/$_rss_pid/status" > $OUT/wrss1.rss
+cat > /tmp/rsstop/top <<EOT
+#!/bin/sh
+cat <<'EOP'
+top - 10:00:00 up 1 day,  1:00,  0 users,  load average: 0.10, 0.20, 0.30
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+$_rss_pid root      20   0 1048576  20480   1000 S  30.0   4.0   0:01.00 AdGuardHome
+EOP
+EOT
+pl wrss2
+PATH="/tmp/rsstop:$PATH" sh agent_openwrt.sh --dry-run > $OUT/wrss2.json 2> $OUT/wrss2.err
+# wait reports the kill (143), which set -e must not take for a failure.
+kill "$_rss_pid" 2>/dev/null; wait "$_rss_pid" 2>/dev/null || true
+rm -rf /tmp/rsstop
+fresh
+# A QMI modem without ModemManager, and ModemManager (R107). uqmi answers
+# only with -d and the device the qmi interface names; mmcli prints the
+# signal-to-noise ratio as "s/n". Both override the HiLink values the stubs
+# answer in every run.
+mknod /dev/cdc-wdm0 c 180 176
+pl wqmi
+PATH="/work/stubs/modem-qmi:$PATH" sh agent_openwrt.sh --dry-run > $OUT/wqmi.json 2> $OUT/wqmi.err
+rm -f /dev/cdc-wdm0
+fresh
+pl wmm
+PATH="/work/stubs/modem-mm:$PATH" sh agent_openwrt.sh --dry-run > $OUT/wmm.json 2> $OUT/wmm.err
+fresh
+# A client-mode uplink next to the access points (R74): its one "station"
+# is the AP it joined, which is no client of this router.
+pl wsta1
+BK_STUB_WIFI_STA=1 sh agent_openwrt.sh --dry-run > $OUT/wsta1.json 2> $OUT/wsta1.err
+fresh
+# mwan3's gateway is the one member of the policy the catch-all IPv4 rule
+# uses, and every interface keeps the state mwan3 names (R73).
+for _m in balance failover down; do
+    pl "wmw-$_m"
+    BK_STUB_MWAN3=$_m sh agent_openwrt.sh --dry-run > "$OUT/wmw-$_m.json" 2> "$OUT/wmw-$_m.err"
+    fresh
+done
 # Neither nft nor iptables: unknown, not "off". The image has no iptables
 # applet at all, which is what a router without the compat layer looks like.
 stub_off nft
@@ -829,6 +1027,49 @@ STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.sh --dry-run > $OUT/wl
 cp "$PRIV/last-payload.json" $OUT/wlp3_last.json 2>/dev/null || true
 fresh
 
+# --- wrej1..wrej6: a refused report is followed by a heartbeat (E3) -----------
+# The seam writes the heartbeat next to the canned answer instead of POSTing.
+#   wrej1   400: a heartbeat of a fixed shape - who, version, uptime, the code,
+#           the payload's length, no member named (the report is valid JSON
+#           here) - and the run's one log line says so
+#   wrej1b  the next report is accepted: the refused minute counted as not
+#           stored, and no heartbeat
+#   wrej2   413: a heartbeat; the member scan runs on a 400 only
+#   wrej3..5  401, 500 and 000: no heartbeat
+#   wrej6   a member that is no JSON (sqm_enabled from a planted WAN path
+#           cache): the 400's heartbeat names it, and only it. Not listed
+#           with pl: its payload is invalid on purpose.
+hb() { # TAG CODE BODY
+    resp "$2" "$3"
+    rm -f /tmp/wack-resp.json.heartbeat
+    _rc=0
+    STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.sh --dry-run > "$OUT/$1.json" 2> "$OUT/$1.err" || _rc=$?
+    echo "$_rc" > "$OUT/$1_rc.txt"
+    if [ -e /tmp/wack-resp.json.heartbeat ]; then cp /tmp/wack-resp.json.heartbeat "$OUT/$1_hb.json"
+    else echo none > "$OUT/$1_hb.json"; fi
+    # The heartbeat holds the key: nothing of it stays in /tmp.
+    rm -f /tmp/wack-resp.json.heartbeat
+    grep 'Odeslani selhalo' /tmp/status-agent-openwrt.log 2>/dev/null | tail -n 1 > "$OUT/$1_log.txt" || true
+}
+echo "AGENT_KEY=HBTESTKEY01" > /root/agent/agent_openwrt.cfg
+pl wrej1
+hb wrej1 400 '{"success":false,"message":"Neplatny JSON format: Syntax error"}'
+pl wrej1b
+hb wrej1b 200 '{"status":"ok"}'
+pl wrej2
+hb wrej2 413 ''
+pl wrej3
+hb wrej3 401 '{"success":false}'
+pl wrej4
+hb wrej4 500 ''
+pl wrej5
+hb wrej5 000 ''
+fresh
+printf '%s\n{}\nmaybe\nnull\nnull\nnull\n\nend\n' "$(date +%s)" > "$PRIV/wan-path.cache"
+hb wrej6 400 '{"success":false,"message":"Neplatny JSON format: Syntax error"}'
+rm -f /root/agent/agent_openwrt.cfg
+fresh
+
 # --- wdl0..wdl2: the run's deadline (WW-04) -----------------------------------
 # The POST's limit is what is left of 58 s after the start, minus 5 s for the
 # name lookup, between 5 and 20 s; the service checks wait for the next minute
@@ -843,6 +1084,185 @@ BK_STUB_UPTIME_ADD=40 STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.
 pl wdl2
 BK_STUB_UPTIME_ADD=50 STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.sh --dry-run > $OUT/wdl2.json 2> $OUT/wdl2.err
 fresh
+
+# --- wbnd1..wbnd7: bounded calls (C1, 0.1.15) ---------------------------------
+# A tool that waits in the kernel no longer holds the run. df stands in for
+# every bounded tool; each run's wall time is taken on the container's clock.
+#   wbnd1  df_root hangs: killed after 5 s, hdd null, the run goes on (the
+#          filesystem list is df_fs, its own tag), timeout:df_root
+#   wbnd2  the next run skips df_root once: skipped:df_root
+#   wbnd3  and the one after asks again: no token
+#   wbnd4  a df_fs process the kernel still holds (planted: a live PID and
+#          its start time in bnd.skip) is skipped while it lives: stuck:df_fs
+#   wbnd5  it is gone: asked again, and syslog says so
+#   wbnd6  df_root hangs and leaves a process outside its tree on the FIFO:
+#          stuck:df_root, abandoned without waiting, the later calls of the
+#          run get 1 s, and the FIFO is not left behind
+#   wbnd7  the next run skips df_root once
+bnd() { # TAG [VAR=VALUE...]: one dry run, its wall time and bnd.skip filed under TAG
+    _bt=$1; shift
+    _b0=$(realcs)
+    pl "$_bt"
+    env "$@" sh agent_openwrt.sh --dry-run > "$OUT/$_bt.json" 2> "$OUT/$_bt.err" || true
+    echo $(( $(realcs) - _b0 )) > "$OUT/${_bt}_cs.txt"
+    cat "$PRIV/bnd.skip" > "$OUT/${_bt}_skip.txt" 2>/dev/null || : > "$OUT/${_bt}_skip.txt"
+    if [ -e "$PRIV/bnd.fifo" ]; then echo fifo; else echo none; fi > "$OUT/${_bt}_fifo.txt"
+}
+fresh
+touch /tmp/df.hold
+bnd wbnd1 BK_STUB_DF_HOLD=/tmp/df.hold BK_STUB_DF_HOLD_S=30
+bnd wbnd2
+bnd wbnd3
+sleep 300 &
+_bs=$!
+read -r _bl < "/proc/$_bs/stat"; set -- ${_bl##*") "}
+printf 'df_fs %s %s\n' "$_bs" "${20}" > "$PRIV/bnd.skip"
+echo "# wbnd4" >> $OUT/logger.log
+bnd wbnd4
+kill -9 "$_bs" 2>/dev/null; wait "$_bs" 2>/dev/null || true
+echo "# wbnd5" >> $OUT/logger.log
+bnd wbnd5
+echo "# end" >> $OUT/logger.log
+fresh
+touch /tmp/df.escape
+echo "# wbnd6" >> $OUT/logger.log
+bnd wbnd6 BK_STUB_DF_ESCAPE=/tmp/df.escape
+echo "# end" >> $OUT/logger.log
+bnd wbnd7
+for _p in /proc/[0-9]*; do
+    read -r _pc 2>/dev/null < "$_p/cmdline" || continue
+    case "$_pc" in sleep60) kill -9 "${_p#/proc/}" 2>/dev/null ;; esac
+done
+rm -f /tmp/df.hold /tmp/df.escape
+fresh
+
+# --- wbnd8..wbnd10: the other bounded tools (C1) -------------------------------
+# btrfs, nft, wg, top and logread under the same bound. BK_STUB_HANG names the
+# stubs that hang (nft, wg, logread); top and btrfs hang from a PATH of their
+# own: the container's top is busybox's (a stub in bin/ would change which
+# form the agent picks), and there is no btrfs by default.
+#   wbnd8   all five hang: each is killed at its bound, and what it would
+#           have told is unknown - btrfs_errors, firewall_enabled and the
+#           counters, wireguard_peers and both top lists are null, and the
+#           WAN path is not cached with an unknown flowtable
+#   wbnd9   the next run skips all five once, without calling them
+#   wbnd10  they answer again (btrfs from a stub that counts 3 errors), and
+#           the top snapshot and the log ring are left as empty files
+mkdir -p /tmp/hangbin /tmp/okbin
+printf '#!/bin/sh\nexec sleep 30\n' > /tmp/hangbin/top
+cp /tmp/hangbin/top /tmp/hangbin/btrfs
+cat > /tmp/okbin/btrfs <<'EOF_BTRFS'
+#!/bin/sh
+printf '[/dev/sda2].write_io_errs    0\n[/dev/sda2].read_io_errs     2\n'
+printf '[/dev/sda2].flush_io_errs    0\n[/dev/sda2].corruption_errs  1\n'
+printf '[/dev/sda2].generation_errs  0\n'
+EOF_BTRFS
+chmod +x /tmp/hangbin/top /tmp/hangbin/btrfs /tmp/okbin/btrfs
+fresh
+echo "# wbnd8" >> $OUT/nft_calls.log
+bnd wbnd8 BK_STUB_HANG="nft wg logread" PATH="/tmp/hangbin:$PATH"
+ls -A "$PRIV" > $OUT/wbnd8_priv.txt
+echo "# wbnd9" >> $OUT/nft_calls.log
+bnd wbnd9 PATH="/tmp/hangbin:$PATH"
+echo "# wbnd10" >> $OUT/nft_calls.log
+bnd wbnd10 PATH="/tmp/okbin:$PATH"
+echo "# end" >> $OUT/nft_calls.log
+printf 'top.out %s logread.out %s\n' "$(wc -c < "$PRIV/top.out" | tr -d ' ')" \
+    "$(wc -c < "$PRIV/logread.out" | tr -d ' ')" > $OUT/wbnd10_scratch.txt
+for _p in /proc/[0-9]*; do
+    read -r _pc 2>/dev/null < "$_p/cmdline" || continue
+    case "$_pc" in sleep30) kill -9 "${_p#/proc/}" 2>/dev/null ;; esac
+done
+rm -rf /tmp/hangbin /tmp/okbin
+fresh
+
+# --- wbndl: bk_bounded itself, lifted from the agent (C1) ----------------------
+# What a full run cannot make happen on cue: a child of the shell that exits
+# at the wrong moment, and a bound the run cuts short.
+#   race     60 calls, each right after a child that exits at once: the open
+#            of the FIFO is interrupted (EINTR) in a quarter to a third of
+#            them on busybox 1.36, and every call must still be bounded and
+#            answered (a skipped block used to leave a wait with no bound)
+#   stretch  a child gone 3 s into a 5 s bound restarts busybox's read -t:
+#            the call still ends within the bound and one slice
+#   capped, late  the bound cut to 1 s by an earlier stuck call, then by the
+#            run's deadline: "budget", and no skip line for the next run
+#   rwq, rwh  the read-write fallback (the fourth open), forced: a quick
+#            tool answers within a slice, a hung one is a timeout, not stuck
+# A watchdog ends the shell if a call is not bounded after all.
+sed -n -e '/^bk_proc_start() {/,/^}/p' -e '/^bk_lock_tree() {/,/^}/p' -e '/^bk_alive() {/,/^}/p' \
+    -e '/^bk_bnd_note() {/,/^}/p' -e '/^bk_bnd_load() {/,/^}/p' -e '/^bk_bnd_cs() {/,/^}/p' \
+    -e '/^bk_bnd_wait() {/,/^}/p' -e '/^bk_bounded() {/,/^}/p' agent_openwrt.sh > /tmp/bndl.sh
+sed 's/_bb_try=0$/_bb_try=3/' /tmp/bndl.sh > /tmp/bndl-rw.sh
+bndl() { # LIFTED-FILE: the agent's bounded calls in a shell of their own
+    BK_PRIVATE_DIR=/tmp/bndl.d; rm -rf "$BK_PRIVATE_DIR"; mkdir -p "$BK_PRIVATE_DIR"
+    BK_BND_FIFO=$BK_PRIVATE_DIR/bnd.fifo; BK_BND_SKIP=$BK_PRIVATE_DIR/bnd.skip
+    BK_BND_RESERVE_S=10; BK_NL='
+'
+    bk_bnd_fifo=""; bk_bnd_skip=""; bk_bnd_stuck=""; bk_bnd_errs=""
+    bk_syslog() { echo "syslog: $1"; }
+    bk_proc_where() { _pw=wchan; }
+    bk_time_left() { _left=""; }
+    . "$1"
+}
+watched() { # OUTFILE CMD...: CMD in the background, killed after 90 s
+    _wo=$1; shift
+    "$@" > "$_wo" 2>&1 &
+    _wl=$!
+    # Looks once a second, so it leaves no sleep behind once CMD is reaped.
+    ( _wn=0
+      while [ "$_wn" -lt 90 ] && kill -0 "$_wl" 2>/dev/null; do sleep 1; _wn=$((_wn + 1)); done
+      kill -9 "$_wl" 2>/dev/null ) &
+    _wk=$!
+    wait "$_wl" 2>/dev/null || true
+    wait "$_wk" 2>/dev/null || true
+}
+bndl_main() {
+    # The agent runs without set -e: a read -t that times out is no error.
+    set +e
+    bndl /tmp/bndl.sh
+    _ok=0; _i=0
+    while [ "$_i" -lt 60 ]; do
+        _i=$((_i + 1))
+        true &
+        bk_bounded 5 race "$BK_PRIVATE_DIR/out" echo "answer $_i"
+        _a=""; read -r _a < "$BK_PRIVATE_DIR/out"
+        [ "$_bb_rc" = 0 ] && [ "$_a" = "answer $_i" ] && _ok=$((_ok + 1))
+    done
+    echo "race $_ok/$_i"
+    sleep 3 &
+    _t0=$(realcs)
+    bk_bounded 5 stretch "$BK_PRIVATE_DIR/out" sleep 30
+    echo "stretch $_bb_rc $(( $(realcs) - _t0 ))"
+    bk_bnd_stuck=1
+    bk_bounded 5 capped "$BK_PRIVATE_DIR/out" sleep 30
+    echo "capped $_bb_rc"
+    bk_bnd_stuck=""
+    bk_time_left() { _left=11; }
+    bk_bounded 5 late "$BK_PRIVATE_DIR/out" sleep 30
+    echo "late $_bb_rc"
+    echo "errs$bk_bnd_errs"
+    echo "skip $(tr '\n' ' ' < "$BK_BND_SKIP")"
+}
+bndl_rw() {
+    # The agent runs without set -e: a read -t that times out is no error.
+    set +e
+    bndl /tmp/bndl-rw.sh
+    _t0=$(realcs)
+    bk_bounded 5 rwq "$BK_PRIVATE_DIR/out" echo quick
+    _a=""; read -r _a < "$BK_PRIVATE_DIR/out"
+    echo "rwq $_bb_rc $_a $(( $(realcs) - _t0 ))"
+    bk_bounded 2 rwh "$BK_PRIVATE_DIR/out" sleep 30
+    echo "rwh $_bb_rc"
+    echo "errs$bk_bnd_errs"
+}
+watched $OUT/wbndl.txt bndl_main
+watched $OUT/wbndl_rw.txt bndl_rw
+for _p in /proc/[0-9]*; do
+    read -r _pc 2>/dev/null < "$_p/cmdline" || continue
+    case "$_pc" in sleep30) kill -9 "${_p#/proc/}" 2>/dev/null ;; esac
+done
+rm -rf /tmp/bndl.d /tmp/bndl.sh /tmp/bndl-rw.sh
 
 # --- wsc1: what "the port listens" is read from (R6) --------------------------
 # A service check asks for the port when its process is not found, and Service
@@ -890,6 +1310,32 @@ pl wsc1
 STATUS_TEST_RESPONSE=/tmp/wack-resp.json sh agent_openwrt.sh --dry-run > $OUT/wsc1.json 2> $OUT/wsc1.err
 rm -f /tmp/fakeroot/proc/net/tcp /tmp/fakeroot/proc/net/tcp6 /tmp/fakeroot/proc/net/udp /tmp/fakeroot/proc/net/udp6 \
     /etc/config/dropbear /etc/mosquitto/mosquitto.conf "$SVC_CACHE"
+if [ -f "$SVC_CACHE.keep" ]; then mv "$SVC_CACHE.keep" "$SVC_CACHE"; fi
+fresh
+# Docker, WireGuard, Sentinel and OpenVPN running as they run on a router
+# (R106): dockerd with its socket and /etc/config/dockerd, a WireGuard
+# interface with a peer that handshook and the netifd handler on UDP 51820,
+# sentinel-proxy with /etc/config/sentinel, openvpn on UDP 1194. The socket
+# is syslogd's /dev/log, the one unix socket busybox can make here.
+if [ -f "$SVC_CACHE" ]; then mv "$SVC_CACHE" "$SVC_CACHE.keep"; fi
+mkdir -p /lib/netifd/proto /var/run
+: > /etc/config/dockerd; : > /etc/config/sentinel; : > /etc/config/openvpn; : > /lib/netifd/proto/wireguard.sh
+syslogd -O /dev/null
+ln -s /dev/log /var/run/docker.sock
+{ echo "$UNH"
+  echo '  10: 00000000:04AA 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 1011 2 0000000000000000 0'
+  echo '  11: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 0 2 0000000000000000 0'
+} > /tmp/fakeroot/proc/net/udp
+pl wsvc1
+BK_STUB_PIDOF_RUNNING="dockerd sentinel-proxy openvpn" sh agent_openwrt.sh --dry-run > $OUT/wsvc1.json 2> $OUT/wsvc1.err
+# The same router as a WireGuard client: no listen_port in uci, so no port
+# is claimed, though something listens on 51820.
+rm -f "$SVC_CACHE"
+pl wsvc2
+BK_STUB_WG_PORT=none BK_STUB_PIDOF_RUNNING="dockerd sentinel-proxy openvpn" sh agent_openwrt.sh --dry-run > $OUT/wsvc2.json 2> $OUT/wsvc2.err
+killall syslogd 2>/dev/null || true
+rm -f /etc/config/dockerd /etc/config/sentinel /etc/config/openvpn /lib/netifd/proto/wireguard.sh \
+    /var/run/docker.sock /tmp/fakeroot/proc/net/udp "$SVC_CACHE"
 if [ -f "$SVC_CACHE.keep" ]; then mv "$SVC_CACHE.keep" "$SVC_CACHE"; fi
 fresh
 
@@ -1153,6 +1599,19 @@ urun wreb1
 fresh
 for _i in 2 3 4; do urun "wreb$_i"; done
 urun wreb5 -
+# A key the server no longer knows is no verdict on the version (R187):
+# four reports answered 401 after an update count no refusal, and the new
+# version stays. They are still runs without a report: at the 30-run limit
+# a 401 rolls back like no answer at all (w401c1, w401c2).
+fresh
+reset_upd
+offer good "$(usha good)" 9.9.9
+urun w401a
+printf '401\n{"success":false,"message":"Neplatny klic agenta nebo monitor neexistuje."}\n' > /tmp/upd-resp.json
+for _i in 1 2 3 4; do urun "w401b$_i"; done
+printf '9.9.9 %s 29 0\n' "$(usha good)" > "$PRIV/update.probation"
+urun w401c1
+urun w401c2 -
 rm -rf "$UPD" /srv/upd /tmp/curlbin /tmp/upd-resp.json
 fresh
 
@@ -1334,6 +1793,9 @@ rm -f $OUT/logread_now.log
 pl wlog9
 BK_STUB_LOG=cut sh agent_openwrt.sh --dry-run > $OUT/wlog9.json 2> $OUT/wlog9.err
 mv $OUT/logread_now.log $OUT/wlog9_now.txt
+fresh
+pl wlog10
+BK_STUB_LOG=severity sh agent_openwrt.sh --dry-run > $OUT/wlog10.json 2> $OUT/wlog10.err
 rm -f "$BK_LOG_OFF" $OUT/logread_now.log
 fresh
 
@@ -1379,9 +1841,64 @@ echo "LTE_API=nope" > /root/agent/agent_openwrt.cfg
 hl wlte2
 rm -f /root/agent/agent_openwrt.cfg
 fresh
+# Only a DHCP ethernet modem has the web API (R236): a QMI link is asked
+# nothing (wlte3). The API is at the gateway of the link's default route,
+# which need not be .1 of its address (wlte4).
+export BK_STUB_LTE_PROTO=qmi
+hl wlte3
+unset BK_STUB_LTE_PROTO
+fresh
+export BK_STUB_LTE_GW=192.168.8.254
+hl wlte4
+unset BK_STUB_LTE_GW
+fresh
+# A Wi-Fi client uplink is DHCP too: its device has phy80211, and its .1 is
+# the upstream router, which is asked nothing (wlte5).
+mkdir -p /tmp/fakeroot/sys/class/net/wlan9
+: > /tmp/fakeroot/sys/class/net/wlan9/phy80211
+export BK_STUB_LTE_DEV=wlan9
+hl wlte5
+unset BK_STUB_LTE_DEV
+rm -rf /tmp/fakeroot/sys/class/net/wlan9
+fresh
 # --help says what a dry run really does - it asks the modem and the radios
 # like a cron run - and names the switch.
 sh agent_openwrt.sh --help > $OUT/help.txt 2>&1
+
+# --- wcfg1..5, wcfgu: the cfg's integers are decimal and clamped -----------
+# ash reads a leading 0 as octal: 08 ended the run before its first log line,
+# 024 went out as a bare 024 the server refuses, and 0 asked the modem for
+# the operator every minute. Each run is `|| true`: a run that aborts fails
+# its own checks, not the whole harness under `set -e`.
+#   wcfg1  HEAVY_OP_INTERVAL_HOURS=08: 8 h
+#   wcfg2  024: 24 h, in valid JSON
+#   wcfg3  0, cold: 1 h, and the operator is asked
+#   wcfg4  0 again: the operator cache holds for that hour
+#   wcfg5  SMART 090 and 010 in the cfg, 20 digits from the environment: 168 h
+fresh
+echo "HEAVY_OP_INTERVAL_HOURS=08" > /root/agent/agent_openwrt.cfg
+hl wcfg1 || true
+echo "HEAVY_OP_INTERVAL_HOURS=024" > /root/agent/agent_openwrt.cfg
+hl wcfg2 || true
+fresh
+echo "HEAVY_OP_INTERVAL_HOURS=0" > /root/agent/agent_openwrt.cfg
+hl wcfg3 || true
+hl wcfg4 || true
+printf 'SMART_INTERVAL_MINUTES=090\nSMART_TIMEOUT_SEC=010\n' > /root/agent/agent_openwrt.cfg
+( export STATUS_HEAVY_OP_INTERVAL_HOURS=99999999999999999999; hl wcfg5 ) || true
+rm -f /root/agent/agent_openwrt.cfg
+fresh
+# The helper itself on the busybox ash of this image, taken from the agent.
+{ sed -n '/^bk_cfg_uint() {/,/^}/p' agent_openwrt.sh
+  cat <<'M'
+for v in 08 024 0 000 1 168 169 999999999 000000000008 99999999999999999999 "" abc -1 7.5; do
+    bk_cfg_uint "$v" 24 1 168; printf '[%s]=%s\n' "$v" "$_t"
+done
+bk_cfg_uint 090 60 60 10080; printf 'smart[090]=%s\n' "$_t"
+bk_cfg_uint 010 60 10 180; printf 'timeout[010]=%s\n' "$_t"
+M
+} > /tmp/wcfgu.sh
+sh /tmp/wcfgu.sh > $OUT/wcfgu.txt 2> $OUT/wcfgu.err || true
 
 # --- whl*, wlogin*, wnoplmn*, wcut*, wdead: session and caches (0.1.12.1) ----
 # A token firmware (E3372h-320) refuses every GET without the session that
@@ -1435,6 +1952,31 @@ hl wcut2 cut; hlfiles wcut2
 fresh
 hl wdead dead; hlfiles wdead
 fresh
+# --- wnum1, wjnum: a value that is no JSON number is null -------------------
+# One member the server's json_decode refuses voids the whole minute report.
+# The modem garbles every number it can (bin/wget badnum): each such value is
+# null on its own, the bound ">=-51dBm" keeps its -51, and the rest of the
+# payload still parses.
+hl wnum1 badnum
+fresh
+# The helpers themselves on the busybox ash of this image, taken from the
+# agent; bk_xml_num with the XML lookup replaced by $XV. The newline case
+# prints over two lines, which the check reads as "j[1 2]".
+{ sed -n -e '/^bk_uint() {/,/^}/p' -e '/^bk_jnum() {/,/^}/p' \
+      -e '/^        bk_xml_num() {/,/^        }/p' agent_openwrt.sh
+  cat <<'M'
+bk_xml_tag() { _xr=$XV; }
+u() { if bk_uint "$1"; then printf 'u[%s]=y\n' "$1"; else printf 'u[%s]=n\n' "$1"; fi; }
+j() { if bk_jnum "$1"; then printf 'j[%s]=y\n' "$1"; else printf 'j[%s]=n\n' "$1"; fi; }
+x() { XV=$1; bk_xml_num rsrp; printf 'x[%s]=%s\n' "$1" "$_xr"; }
+for v in 0 10 123456789012345678 "" 007 08 1.2.3 -5 1234567890123456789; do u "$v"; done
+for v in 0 -0 7 -95 12.5 -10.0 0.05 1234567 "" - -- 007 01 00.5 1. -1. .5 -.5 1.2.3 -95-97 0x1A2B 1e5 inf nan 0123; do j "$v"; done
+j "1
+2"
+for v in -85dBm -6.0dB '&gt;=-51dBm' '&lt;=-140dBm' '-95 dBm' ' -85dBm ' -95dBm/-97dBm 0x1A2B3C 1234ABCD 007 12. Unknown N/A ""; do x "$v"; done
+M
+} > /tmp/wjnum.sh
+sh /tmp/wjnum.sh > $OUT/wjnum.txt 2> $OUT/wjnum.err || true
 # --- wst1..3: the modem stops answering and answers again (0.1.12.1) --------
 # A modem that answers writes nothing (no hilink.state, no line); one that
 # goes silent and comes back is one line each way in syslog, and the state
@@ -1446,6 +1988,38 @@ fresh
 # What the agent logged in these runs, for the check that no session or token
 # is in any file of out/ (their stderr is there already).
 cp /tmp/status-agent-openwrt.log $OUT/hl_agent_log.txt 2>/dev/null || true
+
+# --- wreg1: --register keeps its token in a file only root can open ---------
+# 0.1.13 wrote the body to /tmp/status-agent-register.$$ with a plain `>`: a
+# file another user had made under a guessed PID kept its owner and mode, and
+# that user read the token. mktemp makes the file new, 0600 and unguessable.
+# The agent is a copy, because --register writes its cfg next to itself and
+# the real one must keep its own. The image has no curl or uclient-fetch, so
+# the wget put in front of the stubs (whose wget is the modem) is the one
+# asked: it files what it found behind --post-file= and answers a key. It
+# files its $PPID too: ash execs the last command of a $(...) in place, so
+# that is the agent's $$, the old name's suffix. Once this container's PIDs
+# reach six digits, the name pattern alone would let the old name through.
+mkdir -p /tmp/wreg/bin
+cp agent_openwrt.sh /tmp/wreg/agent_openwrt.sh
+cat > /tmp/wreg/bin/wget <<'M'
+#!/bin/sh
+for _a; do case "$_a" in --post-file=*) _pf=${_a#--post-file=} ;; esac; done
+{
+    echo "file $_pf"
+    ls -l "$_pf" | cut -c1-10
+    if grep -q '"token":"wreg-tok-0001"' "$_pf"; then echo body; else echo nobody; fi
+    echo "ppid $PPID"
+    case " $* " in *wreg-tok-0001*) echo argv ;; esac
+} >> /work/out/wreg1_wget.txt 2>&1
+printf '{"agent_key":"K"}\n'
+M
+chmod +x /tmp/wreg/bin/wget
+BK_REG_TOKEN=wreg-tok-0001 PATH="/tmp/wreg/bin:$PATH" sh /tmp/wreg/agent_openwrt.sh --register - http://localhost:9/ \
+    < /dev/null > $OUT/wreg1.txt 2> $OUT/wreg1.err || true
+ls -d /tmp/status-agent-register* > $OUT/wreg1_left.txt 2>/dev/null || true
+{ ls -l /tmp/wreg/agent_openwrt.cfg | cut -c1-10; cat /tmp/wreg/agent_openwrt.cfg; } > $OUT/wreg1_cfg.txt 2>/dev/null || true
+rm -rf /tmp/wreg
 
 # Agent hardening (identity cache, last payload, remote actions); the version
 # stamp it needs was written by the runs above and lives outside $PRIV.
