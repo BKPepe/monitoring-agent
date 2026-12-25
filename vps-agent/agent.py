@@ -8,7 +8,9 @@ Nevyžaduje žádné externí knihovny (pouze standardní Python 3).
 import os
 import re
 import sys
+import glob
 import time
+import shutil
 import socket
 import json
 import hmac
@@ -45,6 +47,7 @@ AUTO_UPDATE = False  # Povolení automatických aktualizací agenta ze serveru
 HEAVY_OP_INTERVAL_HOURS = 24  # Interval pro náročné operace v hodinách (výchozí 24h)
 REMOTE_ACTIONS_ENABLED = False  # Opt-in: povolení HMAC-podepsaných vzdálených akcí ze serveru
 ALLOWED_ACTIONS = "restart_service,reboot_server"  # Whitelist povolených akcí (čárkou oddělené)
+RESTART_SERVICES = ""  # The services restart_service may restart, comma-separated. Empty = none
 # ===========================
 
 # Načtení z Environment proměnných
@@ -58,6 +61,8 @@ if os.environ.get("STATUS_REMOTE_ACTIONS_ENABLED"):
     REMOTE_ACTIONS_ENABLED = os.environ.get("STATUS_REMOTE_ACTIONS_ENABLED") == "1"
 if os.environ.get("STATUS_ALLOWED_ACTIONS"):
     ALLOWED_ACTIONS = os.environ.get("STATUS_ALLOWED_ACTIONS")
+if os.environ.get("STATUS_RESTART_SERVICES"):
+    RESTART_SERVICES = os.environ.get("STATUS_RESTART_SERVICES")
 if os.environ.get("STATUS_HEAVY_OP_INTERVAL_HOURS"):
     try:
         HEAVY_OP_INTERVAL_HOURS = int(os.environ.get("STATUS_HEAVY_OP_INTERVAL_HOURS"))
@@ -91,6 +96,8 @@ if os.path.exists(cfg_path):
                         REMOTE_ACTIONS_ENABLED = v == "1"
                     elif k == "ALLOWED_ACTIONS":
                         ALLOWED_ACTIONS = v
+                    elif k == "RESTART_SERVICES":
+                        RESTART_SERVICES = v
                     elif k == 'HEAVY_OP_INTERVAL_HOURS':
                         try:
                             HEAVY_OP_INTERVAL_HOURS = int(v)
@@ -99,7 +106,7 @@ if os.path.exists(cfg_path):
     except Exception:
         pass
 
-AGENT_VERSION = "0.1.4"
+AGENT_VERSION = "0.1.5"
 
 # --selfcheck: the updater runs a freshly downloaded copy this way before it
 # replaces the running agent (see self_update). It is the whole collection of
@@ -120,7 +127,6 @@ if SELFCHECK:
         sys.stderr.write("--selfcheck spousti jen aktualizace agenta (BK_UPDATE_SELFCHECK=1).\n")
         sys.exit(2)
     import atexit
-    import shutil
     import tempfile
     _data_dir = tempfile.mkdtemp(prefix='bk-selfcheck.')
     atexit.register(shutil.rmtree, _data_dir, True)
@@ -151,6 +157,16 @@ LOG_FILE = os.path.join(_data_dir, 'agent.log')
 # covered all of it. Two dry runs in a row still delta against each other.
 DRY_RUN = '--dry-run' in sys.argv or '--print' in sys.argv or SELFCHECK
 _STATE_SUFFIX = '.dryrun' if DRY_RUN else ''
+if SELFCHECK:
+    # The answers the running agent keeps for a day go along: asked for anew,
+    # a disk or a package manager that hangs would use up the minute this
+    # check has, and the host would refuse every release for good.
+    for _name in ('vps_agent_smart_cache.json', 'vps_agent_updates_cache.json'):
+        try:
+            shutil.copy2(os.path.join(_script_dir if os.access(_script_dir, os.W_OK) else '/tmp', _name),
+                         os.path.join(STATE_DIR, _name + _STATE_SUFFIX))
+        except OSError:
+            pass
 NET_STATE_FILE = ('/tmp/status-agent-net.state' if DOCKER_MODE else os.path.join(_data_dir, 'agent_net.state')) + _STATE_SUFFIX
 
 # Self-update bookkeeping sits next to the script itself and is named after
@@ -826,7 +842,8 @@ def get_process_snapshot(limit=5):
     boot_id = _boot_id()
     self_pid = str(os.getpid())
     stats2 = read_all_stats()
-    zombie_count = sum(1 for state, _ in stats2.values() if state == 'Z')
+    # Nothing read is not a machine without zombies.
+    zombie_count = sum(1 for state, _ in stats2.values() if state == 'Z') if stats2 else None
 
     prev_state = None
     if os.path.exists(state_file):
@@ -1064,6 +1081,220 @@ def _probe_smart_status():
         return "N/A (SMART nedostupné pro /dev/" + ", /dev/".join(unknown) + ")", True
     return "OK", True
 
+# --- What waits to be updated ------------------------------------------------
+# Questions to the package manager's own lists and nothing more: no list is
+# fetched, no lock waited for, nothing installed. What cannot be known is
+# None, never a zero: with no lists at all, every one of these tools answers
+# "nothing to do". `root` is empty outside the unit tests.
+
+def _ask(cmd, timeout=20):
+    """(exit code, stdout), or (None, '') when it is missing or too slow."""
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=timeout, env=dict(os.environ, LC_ALL='C'))
+        return res.returncode, res.stdout.decode('utf-8', 'replace')
+    except Exception:
+        return None, ''
+
+
+def _newest_mtime(*patterns):
+    times = []
+    for pattern in patterns:
+        for name in glob.glob(pattern):
+            try:
+                times.append(int(os.path.getmtime(name)))
+            except OSError:
+                pass
+    return max(times, default=None)
+
+
+def _timer_enabled(name):
+    """True, False or None (no such timer, or systemd did not say)."""
+    state = _ask(['systemctl', 'is-enabled', name + '.timer'], 3)[1].strip()
+    return {'enabled': True, 'disabled': False, 'masked': False}.get(state)
+
+
+def _apt_count(origin, *options):
+    """Packages a simulated upgrade would replace: Inst NAME [OLD] (NEW ORIGIN...)."""
+    rc, out = _ask(['apt-get', '-s', '-o', 'Debug::NoLocking=1', *options, 'dist-upgrade'])
+    if rc != 0:
+        return None
+    return len(re.findall(r'^Inst \S+ \[[^\]\n]*\] \(.*' + origin, out, re.M | re.I))
+
+
+def _apt_auto():
+    """The settings as apt reads all its files together, one that is nowhere
+    counts as 0 (see /usr/lib/apt/apt.systemd.daily)."""
+    if not shutil.which('unattended-upgrade'):
+        return False
+    rc, out = _ask(['apt-config', 'shell', 'up', 'APT::Periodic::Unattended-Upgrade', 'on', 'APT::Periodic::Enable'], 5)
+    if rc != 0:
+        return None
+    conf = dict(re.findall(r"^(up|on)='(.*)'$", out, re.M))
+    if conf.get('on') == '0' or conf.get('up', '0') == '0':
+        return False
+    if conf['up'] == 'always' or re.match(r'[1-9]', conf['up']):
+        return _timer_enabled('apt-daily-upgrade')
+    return None
+
+
+def _updates_apt(root):
+    lists = root + '/var/lib/apt/lists'
+    block = {'manager': 'apt', 'pending': None, 'security': None, 'listed_at': None, 'auto': None}
+    if glob.glob(lists + '/*_Packages*'):
+        # The directory moves when a new list came in, Ubuntu's stamp with
+        # every refresh that reached a source. The lists themselves carry the
+        # archive's date, and lists/partial moves even without a network.
+        block['listed_at'] = _newest_mtime(lists, root + '/var/lib/apt/periodic/update-success-stamp')
+        block['pending'] = _apt_count('')
+        suites = [re.sub(r'^.*_dists_|_(In)?Release$', '', name) for name in sorted(glob.glob(lists + '/*_dists_*-security_*Release'))]
+        # Ubuntu Pro has suites of its own on top of the ordinary one.
+        suites = [name for name in suites if not name.endswith(('-infra-security', '-apps-security'))]
+        # Asked on its own, with the security suite first: a fix that a newer
+        # ordinary version has overtaken is not in the list above as one.
+        if suites and block['pending'] is not None:
+            block['security'] = _apt_count('-security', '-t', suites[0]) if block['pending'] else 0
+    if os.path.isdir(root + '/run/systemd/system'):
+        block['auto'] = _apt_auto()
+    return block
+
+
+def _dnf_count(*options):
+    """From the metadata already there (-C), and giving up at once when another
+    dnf holds the lock. 100 means updates. A long name wraps the line, so a
+    package is a line that starts with NAME.ARCH."""
+    rc, out = _ask(['dnf', '-C', '-q', '--setopt=exit_on_lock=1', 'check-update', *options])
+    if rc == 0:
+        return 0
+    if rc != 100:
+        return None
+    return len(re.findall(r'^\S+\.\S+', re.split(r'^Obsoleting', out, flags=re.M)[0], re.M))
+
+
+def _dnf_auto(root):
+    """Only dnf-automatic-install always installs, the others do what the
+    settings say, and out of the box those only download."""
+    known = False
+    for name in ('dnf-automatic-install', 'dnf-automatic', 'dnf5-automatic'):
+        enabled = _timer_enabled(name)
+        if enabled:
+            if name == 'dnf-automatic-install':
+                return True
+            for conf in ('/etc/dnf/automatic.conf', '/etc/dnf/dnf5-plugins/automatic.conf'):
+                try:
+                    with open(root + conf, 'r', encoding='utf-8', errors='replace') as f:
+                        if re.search(r'^[ \t]*apply_updates[ \t]*=[ \t]*(yes|true|on|1)[ \t]*$', f.read(), re.M | re.I):
+                            return True
+                except OSError:
+                    pass
+        known = known or enabled is not None
+    return False if known or not shutil.which('dnf-automatic') else None
+
+
+def _updates_dnf(root):
+    cache = root + '/var/cache/libdnf5'
+    if not os.path.isdir(cache):
+        cache = root + '/var/cache/dnf'
+    block = {'manager': 'dnf', 'pending': None, 'security': None, 'listed_at': None, 'auto': None}
+    # dnf touches primary.xml each time the server confirms it is current.
+    block['listed_at'] = _newest_mtime(cache + '/*/repodata/*primary.xml*')
+    if block['listed_at'] is not None:
+        block['pending'] = _dnf_count()
+        # CentOS Stream publishes no advisories: "none" would be made up.
+        if block['pending'] == 0:
+            block['security'] = 0
+        elif block['pending'] and (glob.glob(cache + '/*base*/repodata/*updateinfo*')
+                                   or glob.glob(cache + '/updates-*/repodata/*updateinfo*')):
+            block['security'] = _dnf_count('--security')
+    if os.path.isdir(root + '/run/systemd/system'):
+        block['auto'] = _dnf_auto(root)
+    return block
+
+
+def _updates_apk(root):
+    block = {'manager': 'apk', 'pending': None, 'security': None, 'listed_at': None, 'auto': None}
+    block['listed_at'] = _newest_mtime(root + '/var/cache/apk/APKINDEX.*', root + '/etc/apk/cache/APKINDEX.*')
+    if block['listed_at'] is not None:
+        # Without --no-network apk 3 fetches a missing or old index by itself.
+        rc, out = _ask(['apk', '--no-network', 'version', '-l', '<'])
+        if rc == 0:
+            block['pending'] = sum(' < ' in line for line in out.splitlines())
+    return block
+
+
+def _probe_updates(root=''):
+    """The block for the payload, None on a system with another manager."""
+    if os.path.isfile(root + '/etc/debian_version') and shutil.which('apt-get'):
+        return _updates_apt(root)
+    if os.path.isdir(root + '/var/lib/rpm') and shutil.which('dnf'):
+        return _updates_dnf(root)
+    if os.path.isfile(root + '/etc/alpine-release') and shutil.which('apk'):
+        return _updates_apk(root)
+    return None
+
+
+# What the answer depends on: installed packages, their lists, the settings.
+_UPDATES_WATCHED = (
+    '/var/lib/dpkg/status', '/var/lib/apt/lists', '/var/lib/apt/periodic/update-success-stamp',
+    '/etc/apt/apt.conf.d', '/etc/apt/apt.conf.d/20auto-upgrades',
+    '/var/lib/rpm/rpmdb.sqlite', '/var/lib/rpm/Packages', '/var/cache/dnf/*.solv', '/var/cache/libdnf5/*/repodata',
+    '/etc/dnf/automatic.conf', '/etc/dnf/dnf5-plugins/automatic.conf',
+    '/lib/apk/db/installed', '/var/cache/apk/APKINDEX.*', '/etc/apk/cache/APKINDEX.*',
+    '/etc/systemd/system/timers.target.wants',
+)
+
+
+def _updates_due(asked_at, now, root=''):
+    """Is it time to ask again: once per HEAVY_OP_INTERVAL_HOURS, and sooner
+    when something the answer depends on has changed - a server updated by
+    hand must not be called outdated for the rest of the day. An upgrade keeps
+    writing these files for minutes, so never within ten minutes."""
+    if not isinstance(asked_at, int) or isinstance(asked_at, bool):
+        return True
+    age = now - asked_at
+    if age < 0 or age >= max(1, HEAVY_OP_INTERVAL_HOURS) * 3600:
+        return True
+    if age < 600:
+        return False
+    changed = _newest_mtime(*[root + name for name in _UPDATES_WATCHED])
+    return changed is not None and changed > asked_at
+
+
+def _clean_updates(block):
+    """The block with its five keys and their types, whatever the cache held:
+    another version may have written it."""
+    if not isinstance(block, dict) or block.get('manager') not in ('apt', 'dnf', 'apk'):
+        return None
+    out = {'manager': block['manager']}
+    for key in ('pending', 'security', 'listed_at'):
+        value = block.get(key)
+        out[key] = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    out['auto'] = block.get('auto') if isinstance(block.get('auto'), bool) else None
+    return out
+
+
+def get_updates():
+    if DOCKER_MODE:
+        return None  # the container's packages, not the host's
+    cache_file = os.path.join(STATE_DIR, 'vps_agent_updates_cache.json' + _STATE_SUFFIX)
+    now = int(time.time())
+    cached = {}
+    try:
+        with open(cache_file, 'r') as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            cached = loaded
+    except Exception:
+        pass
+    # An answer that cannot be kept would have to be asked for every minute.
+    if _updates_due(cached.get('asked_at'), now) and os.access(STATE_DIR, os.W_OK):
+        cached = {'asked_at': now, 'updates': _probe_updates()}
+        try:
+            _atomic_write_json(cache_file, cached)
+        except Exception:
+            pass
+    return _clean_updates(cached.get('updates'))
+
 def get_os_version():
     """Zjistí název a verzi operačního systému ze souboru /etc/os-release"""
     try:
@@ -1082,12 +1313,16 @@ def get_os_version():
         return "Linux"
 
 def get_listening_ports():
-    """Zjistí naslouchající porty (TCP i UDP) z /proc/net/"""
+    """The listening ports (TCP and UDP) from /proc/net, None when they could
+    not be read. An empty list says that nothing listens, and the server takes
+    the services watched by a port for DOWN on it."""
     ports = set()
+    found = False
     try:
         for proto in ['tcp', 'tcp6', 'udp', 'udp6']:
             path = f'/proc/net/{proto}'
             if os.path.exists(path):
+                found = True
                 with open(path, 'r') as f:
                     lines = f.readlines()[1:]
                     for line in lines:
@@ -1101,11 +1336,15 @@ def get_listening_ports():
                                 if 0 < local_port < 65536:
                                     ports.add(local_port)
     except Exception:
-        pass
-    return sorted(list(ports))
+        return None
+    return sorted(ports) if found else None
 
 def get_running_processes():
-    """Vrací seznam názvů běžících procesů z /proc"""
+    """The names of the running processes from /proc, None when none was read.
+
+    The agent is a process itself, so an empty list would only say that the
+    reading failed, and the server took it for "none of the watched processes
+    runs"."""
     processes = set()
     try:
         for pid in os.listdir('/proc'):
@@ -1119,7 +1358,7 @@ def get_running_processes():
                     continue
     except Exception:
         pass
-    return list(processes)
+    return sorted(processes) or None
 
 def get_ts3_process_info():
     """
@@ -1528,7 +1767,6 @@ def self_update(update_info):
         try:
             os.link(SELF_PATH, prev_path)
         except OSError:
-            import shutil
             shutil.copy2(SELF_PATH, prev_path)
     except OSError as e:
         _unlink_quiet(prev_path)
@@ -1672,6 +1910,88 @@ def service_unit_ok(name):
     return not name.endswith(_NON_SERVICE_UNIT_SUFFIXES)
 
 
+def _allowed_actions():
+    return [a.strip() for a in ALLOWED_ACTIONS.split(",") if a.strip()]
+
+
+def restart_names():
+    """The services of RESTART_SERVICES, ten at most. The list is this
+    server's own word: the dashboard offers and restarts nothing else. It is
+    empty while remote actions or restart_service are off, and in Docker,
+    where the services are the container's."""
+    names = []
+    if not REMOTE_ACTIONS_ENABLED or DOCKER_MODE or "restart_service" not in _allowed_actions():
+        return names
+    for name in dict.fromkeys(re.split(r'[,\s]+', RESTART_SERVICES)):
+        if len(names) < 10 and valid_service_name(name) and service_unit_ok(name):
+            names.append(name)
+        elif name:
+            log_debug(f"RESTART_SERVICES: '{name}' vynechávám (není to název služby, nebo jich je víc než deset).")
+    return names
+
+
+SYSTEMD_DIR = '/run/systemd/system'
+INIT_DIR = '/etc/init.d'
+
+
+def _init_script(name):
+    """isfile as well as X_OK: a directory passes X_OK."""
+    path = os.path.join(INIT_DIR, name)
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+
+def service_state(name):
+    """The state of a service in systemd's words: active, reloading, inactive,
+    failed, activating, deactivating, and masked or missing for one that
+    cannot be started. An init script knows active, inactive and failed (LSB,
+    and 32 for a crash in OpenRC). None when it cannot be told."""
+    if os.path.isdir(SYSTEMD_DIR):
+        rc, out = _ask(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', name], 5)
+        unit = dict(re.findall(r'^(\w+)=([a-z-]+)$', out, re.M)) if rc == 0 else {}
+        return {'loaded': unit.get('ActiveState'), 'not-found': 'missing', 'masked': 'masked'}.get(unit.get('LoadState'))
+    script = _init_script(name)
+    if script is None:
+        return 'missing'
+    return {0: 'active', 1: 'inactive', 2: 'inactive', 3: 'inactive', 32: 'failed'}.get(_ask([script, 'status'], 5)[0])
+
+
+def get_restart_services():
+    """The block of the payload, None without a list."""
+    began = time.monotonic()
+    # One that hangs must not hold the report once for each of them.
+    return [{"name": name, "state": service_state(name) if time.monotonic() - began < 5 else None}
+            for name in restart_names()] or None
+
+
+def restart_service(name):
+    """(status, message) of a restart. An exit code of 0 is half an answer: a
+    service can start and end at once. The limit is there because the run lock
+    is held meanwhile."""
+    if os.path.isdir(SYSTEMD_DIR):
+        cmd = ['systemctl', 'restart', name]
+    elif _init_script(name):
+        cmd = [_init_script(name), 'restart']
+    else:
+        return "failed", f"Služba '{name}' na serveru není"
+    try:
+        rc = subprocess.call(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    except subprocess.TimeoutExpired:
+        # subprocess.call kills the client and raises. Left to main() the
+        # exception ended the run and the action stayed "sent" for ever.
+        return "failed", f"Restart služby '{name}' nedoběhl do dvou minut"
+    except OSError:
+        rc = 1
+    if rc != 0:
+        return "failed", f"Restart služby '{name}' se nepodařil (stav: {service_state(name) or 'neznámý'})"
+    time.sleep(5)
+    state = service_state(name)
+    if state is None:
+        return "executed", f"Služba '{name}' byla restartována, její stav nejde zjistit"
+    if state in ('active', 'reloading'):
+        return "executed", f"Služba '{name}' byla restartována a běží"
+    return "failed", f"Služba '{name}' se po restartu nerozběhla (stav: {state})"
+
+
 def _digits(value):
     """action_id / timestamp as an int when they are a plain number (a JSON
     integer or a string of at most 18 ASCII digits), else None. JSON true is
@@ -1722,13 +2042,14 @@ def _action_gate(act_type, act_nonce, svc_name, now):
         return f"nonce nejde uložit do {NONCE_FILE}"
     if not isinstance(act_type, str) or not re.fullmatch(r'[a-z_]+', act_type):
         return "neplatný typ akce"
-    allowed = [a.strip() for a in ALLOWED_ACTIONS.split(",") if a.strip()]
-    if act_type not in allowed:
+    if act_type not in _allowed_actions():
         return f"akce '{act_type}' není v ALLOWED_ACTIONS"
     if act_type == "restart_service" and not valid_service_name(svc_name):
         return "neplatný název služby"
     if act_type == "restart_service" and not service_unit_ok(svc_name):
         return f"'{svc_name}' není služba (jednotka systemd jiného typu)"
+    if act_type == "restart_service" and svc_name not in restart_names():
+        return f"služba '{svc_name}' není v RESTART_SERVICES"
     return None
 
 
@@ -1797,38 +2118,9 @@ def handle_remote_action(res_body):
 
     if act_type == "restart_service":
         # svc_name was checked by _action_gate.
-        try:
-            if subprocess.call(["systemctl", "restart", svc_name],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120) == 0:
-                log_message(f"Restartována služba přes systemctl: {svc_name}")
-                send_action_result(act_id, "executed", f"Služba '{svc_name}' restartována přes systemctl")
-                return
-        except subprocess.TimeoutExpired:
-            # subprocess.call kills the client and raises; without this the
-            # exception escaped to main(), the agent exited 1 and the action
-            # stayed "sent" on the server forever.
-            send_action_result(act_id, "failed", f"Restart '{svc_name}' přes systemctl nedoběhl do 120 s")
-            return
-        except OSError:
-            pass
-        init_script = f"/etc/init.d/{svc_name}"
-        # isfile as well as X_OK: a directory passes X_OK.
-        if os.path.isfile(init_script) and os.access(init_script, os.X_OK):
-            try:
-                rc = subprocess.call([init_script, "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-            except (subprocess.TimeoutExpired, OSError) as e:
-                send_action_result(act_id, "failed", f"Restart '{svc_name}' přes init.d selhal: {e}")
-                return
-            if rc != 0:
-                # "executed" used to go out regardless of the exit code, so a
-                # restart that failed showed as done in the administration.
-                send_action_result(act_id, "failed", f"Restart '{svc_name}' přes init.d skončil kódem {rc}")
-                return
-            log_message(f"Restartována služba přes init.d: {svc_name}")
-            send_action_result(act_id, "executed", f"Služba '{svc_name}' restartována přes init.d")
-        else:
-            log_message(f"VAROVÁNÍ: Služba '{svc_name}' nenalezena nebo není spustitelná.")
-            send_action_result(act_id, "failed", f"Služba '{svc_name}' nenalezena nebo není spustitelná")
+        status, message = restart_service(svc_name)
+        log_message(message)
+        send_action_result(act_id, status, message)
     elif act_type == "reboot_server":
         log_message("PROVÁDÍM REBOOT SERVERU DLE PODEPSANÉHO POKYNU...")
         # Potvrzení musí odejít PŘED rebootem - jakmile reboot ukončí proces,
@@ -1988,7 +2280,7 @@ def main():
             print("\nKonfigurace:")
             print("  Čte nastavení ze souboru agent.cfg nebo proměnných prostředí:")
             print("  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS,")
-            print("  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS")
+            print("  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES")
             sys.exit(0)
         elif arg in ('--version', '-V'):
             print(f"Python VPS Status Agent v{AGENT_VERSION}")
@@ -2054,10 +2346,10 @@ def main():
     processes = get_running_processes()
     os_ver = get_os_version()
     identity = get_system_identity()
-    teamspeak_servers = get_local_teamspeak_servers(ports)
+    teamspeak_servers = get_local_teamspeak_servers(ports or [])
     ts3_process = get_ts3_process_info()
     zombie_count, top_cpu_processes, top_ram_processes = get_process_snapshot()
-    discovered_services = get_discovered_services(ports, processes)
+    discovered_services = get_discovered_services(ports or [], processes or [])
     # These three lived inside send_action_result() by mistake, so main()
     # died with NameError on ram_total_mb before it ever built a payload -
     # the Python agent has not delivered a single report since they were added.
@@ -2090,7 +2382,7 @@ def main():
         "uptime": uptime,
         "smart": smart,
         "ports": ports,
-        "processes": sorted(processes),
+        "processes": processes,
         "teamspeak_servers": teamspeak_servers,
         "ts3_process": ts3_process,
         "zombie_count": zombie_count,
@@ -2100,6 +2392,8 @@ def main():
         "kernel": identity['kernel'],
         "timezone": identity['timezone'],
         "reboot_required": identity['reboot_required'],
+        "updates": get_updates(),
+        "restart_services": get_restart_services(),
         "cloud_provider": identity['cloud_provider'],
         "virtualization": identity['virtualization'],
         "ram_total_mb": ram_total_mb,
@@ -2195,4 +2489,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-# bk-agent-end 0.1.4
+# bk-agent-end 0.1.5

@@ -38,6 +38,12 @@ def text(label, ext):
         return ""
 
 
+def offered(label):
+    """The restart_services of every report in the case."""
+    docs = (json.loads(line) for line in text(label, "posts.jsonl").splitlines())
+    return [doc.get("restart_services", "<no key>") for doc in docs if "action_result" not in doc]
+
+
 def posts(label):
     """(report versions, action results) the fake server received in the case."""
     reports, results = [], []
@@ -94,6 +100,40 @@ for kind in ("sh", "py"):
     _, res = posts(f"{kind}-act-ok")
     check(f"{kind}: a valid signed restart_service runs the service once", f.get("restarts") == "1")
     check(f"{kind}: ... and reports it executed", len(res) == 1 and res[0].get("status") == "executed")
+
+    # What may be restarted is the server's own list, and the report says it.
+    check(f"{kind}: the report offers the listed service with its state, and no systemd target",
+          offered(f"{kind}-act-ok") == [[{"name": "bkfake", "state": "active"}]])
+    for case, block in (("act-nolist", None), ("act-unlisted", [{"name": n, "state": "missing"} for n in ("bkfake2", "bkfak")])):
+        f = facts(f"{kind}-{case}")
+        _, res = posts(f"{kind}-{case}")
+        check(f"{kind}: {case}: a service off RESTART_SERVICES is refused, however well signed",
+              f.get("restarts") == "0" and [r.get("status") for r in res] == ["failed"]
+              and "není v RESTART_SERVICES" in res[0].get("message", "") and offered(f"{kind}-{case}") == [block])
+    for case, status, words in (("act-ok", "executed", "restartována a běží"),
+                                ("act-fails", "failed", "se nepodařil (stav: inactive)"),
+                                ("act-dies", "failed", "nerozběhla (stav: inactive)")):
+        f = facts(f"{kind}-{case}")
+        _, res = posts(f"{kind}-{case}")
+        check(f"{kind}: {case}: the answer says how the restart went ({words})",
+              f.get("restarts") == "1" and [r.get("status") for r in res] == [status] and words in res[0].get("message", ""))
+    show = "show -p LoadState -p ActiveState bkunit,"
+    for case, state, status, words, calls in (
+            ("sd-starts", "failed", "executed", "restartována a běží", show + "restart bkunit," + show),
+            ("sd-fails", "failed", "failed", "nerozběhla (stav: activating)", show + "restart bkunit," + show),
+            ("sd-missing", "missing", "failed", "se nepodařil (stav: missing)", show + "restart bkunit," + show),
+            ("sd-stuck", "failed", "failed", "nedoběhl do dvou minut", show + "restart bkunit,")):
+        if (kind, case) == ("py", "sd-stuck"):
+            continue  # test_agent_py.py has it
+        f = facts(f"{kind}-{case}")
+        _, res = posts(f"{kind}-{case}")
+        check(f"{kind}: {case}: systemctl is asked, told and asked again ({words})",
+              offered(f"{kind}-{case}") == [[{"name": "bkunit", "state": state}]] and f.get("calls") == calls
+              and [r.get("status") for r in res] == [status] and words in res[0].get("message", ""))
+    f = facts(f"{kind}-sd-mute")
+    check(f"{kind}: a systemctl that hangs is asked once and holds the report only for seconds",
+          f.get("calls") == "show -p LoadState -p ActiveState a," and int(f.get("secs", "999")) < 45
+          and offered(f"{kind}-sd-mute") == [[{"name": n, "state": None} for n in "abc"]])
 
     f = facts(f"{kind}-act-replay")
     _, res1 = posts(f"{kind}-act-replay-1")
@@ -177,12 +217,22 @@ for kind in ("sh", "py"):
         f = facts("sh-upd-nopython")
         check("sh: without python3 a good update still installs (fallback check of the self-check line)",
               f.get("agent_sha") == orig.get("good_sha") and f.get("probation", "").startswith("9.9.9 "))
-    if kind == "sh":
-        f = facts("sh-upd-warmcache")
-        t = dict(l.split("=", 1) for l in text("sh-upd-warmcache", "time").split() if "=" in l)
-        check("sh: with a warm heavy cache the self-check runs no SMART - hung disks do not refuse the update",
-              f.get("agent_sha") == orig.get("good_sha") and t.get("smartctl_calls") == "0"
-              and t.get("secs", "999").isdigit() and int(t.get("secs", "999")) < 45)
+    f = facts(f"{kind}-upd-warmcache")
+    t = dict(l.split("=", 1) for l in text(f"{kind}-upd-warmcache", "time").split() if "=" in l)
+    check(f"{kind}: hung disks and a hung apt do not refuse the update - no SMART run, apt asked once ({t})",
+          f.get("agent_sha") == orig.get("good_sha") and t.get("smartctl_calls") == "0" and t.get("apt_calls") == "1"
+          and t.get("secs", "999").isdigit() and int(t.get("secs", "999")) < 45)
+    t = dict(l.split("=", 1) for l in text(f"{kind}-sc-oldcache", "time").split() if "=" in l)
+    try:
+        payload = json.loads(text(f"{kind}-sc-oldcache", "stdout"))["payload"]
+    except (ValueError, KeyError):
+        payload = {}
+    block = payload.get("updates") or {}
+    check(f"{kind}: the self-check over the files of a version without updates asks apt itself, and a hung one gives null ({t}, {block})",
+          t.get("rc") == "0" and t.get("smartctl_calls") == "0" and t.get("apt_calls") == "1"
+          and t.get("secs", "999").isdigit() and int(t.get("secs", "999")) < 45
+          and payload.get("smart") == "OK (cache)" and sorted(block) == ["auto", "listed_at", "manager", "pending", "security"]
+          and block["manager"] == "apt" and block["pending"] is None and block["security"] is None and isinstance(block["listed_at"], int))
     f = facts(f"{kind}-upd-sha")
     check(f"{kind}: a checksum mismatch is not remembered (it may be the transfer)", f.get("refused") == "")
     check(f"{kind}: update refused (space): checked before the download",

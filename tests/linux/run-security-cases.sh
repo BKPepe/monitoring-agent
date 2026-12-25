@@ -24,28 +24,57 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
-# restart_service must reach the init.d fixture below; with systemctl in the
-# image the agents would go through it instead.
-if command -v systemctl >/dev/null 2>&1; then
-    echo "harness: systemctl is present, the init.d fixture would not be used" >&2
+# restart_service must reach the init.d fixture below. On a machine systemd
+# runs the agents would go through systemctl instead.
+if [ -d /run/systemd/system ]; then
+    echo "harness: systemd runs here, the init.d fixture would not be used" >&2
     exit 1
 fi
-# The service a correct restart_service runs: one line per restart.
+# The service a correct restart_service runs: one line per restart, which ends
+# with the code in bkfake.rc and leaves the status in bkfake.after.
 cat > /etc/init.d/bkfake <<'EOF'
 #!/bin/sh
-echo "restart $*" >> /tmp/bkfake.log
+case "$1" in
+    status) exit "$(cat /tmp/bkfake.status 2>/dev/null || echo 0)" ;;
+    *) echo "$*" >> /tmp/bkfake.log
+       [ ! -f /tmp/bkfake.after ] || cp /tmp/bkfake.after /tmp/bkfake.status
+       exit "$(cat /tmp/bkfake.rc 2>/dev/null || echo 0)" ;;
+esac
 EOF
 chmod +x /etc/init.d/bkfake
 # The same, under a name systemd would read as a target: a restart of it must
 # never run (poweroff.target and emergency.target are the real ones).
 cp /etc/init.d/bkfake /etc/init.d/bkfake.target
-# For the warm-cache update case: three disks whose smartctl hangs (the
-# agent's own `timeout 20` fires on each), in a directory put first in PATH
-# for that case only.
+# For the warm-cache update cases: three disks whose smartctl hangs (the
+# agent's own `timeout 20` fires on each) and an apt-get that hangs too, in a
+# directory put first in PATH for those cases only.
 mkdir -p /tmp/slowdisk
 printf '#!/bin/sh\nprintf "sda disk\\nsdb disk\\nsdc disk\\n"\n' > /tmp/slowdisk/lsblk
-printf '#!/bin/sh\necho "smartctl $*" >> /tmp/slowdisk.log\nsleep 30\n' > /tmp/slowdisk/smartctl
-chmod +x /tmp/slowdisk/lsblk /tmp/slowdisk/smartctl
+for tool in smartctl apt-get; do
+    printf '#!/bin/sh\necho "%s $*" >> "$BK_SLOW_LOG"\nexec sleep 30\n' "$tool" > "/tmp/slowdisk/$tool"
+done
+chmod +x /tmp/slowdisk/*
+# A stand-in for systemctl, with the answers systemd 252 gave to the same
+# questions: a unit is what $BK_SD/UNIT.show holds, a restart ends with
+# UNIT.rc and leaves UNIT.after. With UNIT.hang it never answers, with
+# UNIT.stuck its restart never ends.
+mkdir -p /tmp/fakesd
+cat > /tmp/fakesd/systemctl <<'EOF'
+#!/bin/sh
+for unit; do :; done
+echo "$*" >> "$BK_SD/calls.log"
+[ ! -f "$BK_SD/$unit.hang" ] || exec sleep 300
+case "$1" in
+    show) cat "$BK_SD/$unit.show" 2>/dev/null || printf 'LoadState=not-found\nActiveState=inactive\n' ;;
+    restart) [ ! -f "$BK_SD/$unit.stuck" ] || exec sleep 300
+             [ ! -f "$BK_SD/$unit.after" ] || cp "$BK_SD/$unit.after" "$BK_SD/$unit.show"
+             exit "$(cat "$BK_SD/$unit.rc" 2>/dev/null || echo 0)" ;;
+    *) exit 1 ;;
+esac
+EOF
+# Two minutes are two seconds here: the limit of a restart, without waiting.
+printf '#!/bin/sh\nsecs=$1; shift\n[ "$secs" != 120 ] || secs=2\nexec %s "$secs" "$@"\n' "$(command -v timeout)" > /tmp/fakesd/timeout
+chmod +x /tmp/fakesd/*
 # What a path-traversing service name would run. It must never write /tmp/pwned.
 printf '#!/bin/sh\ntouch /tmp/pwned\n' > /tmp/pwn
 chmod +x /tmp/pwn
@@ -59,16 +88,17 @@ sha_of() { if [ -f "$1" ]; then sha256sum "$1" | awk '{print $1}'; else echo non
 scenario() { printf '%s\n' "$1" > "$API/scenario.json"; }
 
 # new_case KIND NAME: a fresh install directory with the agent under test and
-# a config that points it at the fake server, actions and updates on.
+# a config that points it at the fake server, actions and updates on. Of the
+# two services on its list only the first is one.
 new_case() {
     local d="/sec/$1-$2"
     rm -rf "$d"
     mkdir -p "$d"
     cp "$SRC/$(file_of "$1")" "$d/"
-    printf 'API_URL="http://127.0.0.1:%s/agent_api.php"\nAGENT_KEY="%s"\nREMOTE_ACTIONS_ENABLED="1"\nAUTO_UPDATE="1"\n' "$PORT" "$KEY" > "$d/agent.cfg"
+    printf 'API_URL="http://127.0.0.1:%s/agent_api.php"\nAGENT_KEY="%s"\nREMOTE_ACTIONS_ENABLED="1"\nRESTART_SERVICES="bkfake, bkfake.target"\nAUTO_UPDATE="1"\n' "$PORT" "$KEY" > "$d/agent.cfg"
     : > "$API/posts.jsonl"
     : > "$API/gets.log"
-    rm -f /tmp/pwned /tmp/bkfake.log
+    rm -f /tmp/pwned /tmp/bkfake.*
     echo "$d"
 }
 
@@ -146,6 +176,9 @@ variant() {
     sha_of "$out"
 }
 
+# list DIR NAMES: the services this server lets the dashboard restart.
+list() { sed -i "s/^RESTART_SERVICES=.*/RESTART_SERVICES=\"$2\"/" "$1/agent.cfg"; }
+
 act_json() { # ACTION SERVICE [EXTRA_JSON_MEMBERS]
     printf '{"action":{"action":"%s","service_name":"%s","key":"%s","action_id":41%s}}' "$1" "$2" "$KEY" "${3:-}"
 }
@@ -200,6 +233,57 @@ for kind in sh py; do
     scenario "$(act_json restart_service bkfake)"
     run_agent "$kind" "$d" "$kind-act-ok"
     facts "$kind" "$d" "$kind-act-ok"
+
+    # The list of this server decides: without one nothing is restarted and
+    # nothing offered, with one only its names.
+    d=$(new_case "$kind" act-nolist)
+    sed -i '/^RESTART_SERVICES=/d' "$d/agent.cfg"
+    scenario "$(act_json restart_service bkfake)"
+    run_agent "$kind" "$d" "$kind-act-nolist"
+    facts "$kind" "$d" "$kind-act-nolist"
+    d=$(new_case "$kind" act-unlisted)
+    list "$d" "bkfake2,bkfak"
+    run_agent "$kind" "$d" "$kind-act-unlisted"
+    facts "$kind" "$d" "$kind-act-unlisted"
+
+    # How it went: a restart that fails, and one that goes through while the
+    # service is gone a moment later.
+    for c in fails dies; do
+        d=$(new_case "$kind" "act-$c")
+        echo 3 > /tmp/bkfake.after
+        [ "$c" = dies ] || echo 1 > /tmp/bkfake.rc
+        run_agent "$kind" "$d" "$kind-act-$c"
+        facts "$kind" "$d" "$kind-act-$c"
+    done
+
+    # The same on a server systemd runs: a service that is down and starts,
+    # one that starts and falls over, one the server does not have, a restart
+    # that never ends (agent.sh only, the limit of the other is not in PATH),
+    # and a systemctl that says nothing at all about any of three services.
+    mkdir -p /run/systemd/system
+    for c in starts fails missing stuck mute; do
+        [ "$kind-$c" != py-stuck ] || continue
+        export BK_SD="/tmp/sd-$kind-$c"
+        rm -rf "$BK_SD"; mkdir -p "$BK_SD"
+        d=$(new_case "$kind" "sd-$c")
+        list "$d" bkunit
+        scenario "$(act_json restart_service bkunit)"
+        [ "$c" = missing ] || printf 'LoadState=loaded\nActiveState=failed\n' > "$BK_SD/bkunit.show"
+        case "$c" in
+            starts) printf 'LoadState=loaded\nActiveState=active\n' > "$BK_SD/bkunit.after" ;;
+            fails) printf 'LoadState=loaded\nActiveState=activating\n' > "$BK_SD/bkunit.after" ;;
+            missing) echo 5 > "$BK_SD/bkunit.rc" ;;
+            stuck) touch "$BK_SD/bkunit.stuck" ;;
+            mute) touch "$BK_SD/a.hang" "$BK_SD/b.hang" "$BK_SD/c.hang"; list "$d" "a, b, c"; scenario '{}' ;;
+        esac
+        began=$SECONDS
+        run_agent "$kind" "$d" "$kind-sd-$c" PATH="/tmp/fakesd:$PATH"
+        took=$((SECONDS - began))
+        facts "$kind" "$d" "$kind-sd-$c"
+        printf 'calls=%s\nsecs=%s\n' "$(grep -E '^(show|restart) ' "$BK_SD/calls.log" | tr '\n' ',')" "$took" >> "$OUT/$kind-sd-$c.facts"
+    done
+    unset BK_SD
+    rmdir /run/systemd/system
 
     # The same signed answer twice (a proxy cache, a captured response):
     # executed once.
@@ -296,22 +380,43 @@ for kind in sh py; do
         facts sh "$d" sh-upd-nopython
     fi
 
-    # The self-check takes the heavy checks from the running agent's cache
-    # (fresh: that agent refreshed it before its report). With an empty one
+    # The self-check takes the slow answers from the running agent's caches
+    # (fresh: that agent refreshed them before its report). With empty ones
     # it ran SMART on every disk, and three hung disks (3 x 20 s) used up its
-    # 60 s: the host refused every release. Here the cache is warm and the
-    # disks hang - the update must go through, well inside the minute.
-    if [ "$kind" = sh ]; then
-        d=$(new_case sh upd-warmcache)
-        printf 'smart\tOK (cache)\nusb\t0\ndiscovered\t\n' > "$d/agent-heavy.cache"
-        rm -f /tmp/slowdisk.log
-        scenario "{\"update\":{\"agent_type\":\"bash\",\"version\":\"9.9.9\",\"file\":\"sh-good\"}}"
+    # 60 s: the host refused every release. Here the SMART cache is warm and
+    # the disks hang, and so does apt: the running agent asks it once, in
+    # vain, and the self-check must not ask again. The update must go
+    # through, well inside the minute.
+    warm_smart() { # DIR
+        if [ "$kind" = sh ]; then printf 'smart\tOK (cache)\nusb\t0\ndiscovered\t\n' > "$1/agent-heavy.cache"
+        else printf '{"smart": "OK (cache)"}' > "$1/vps_agent_smart_cache.json"; fi
+    }
+    timing() { # LOG STARTED-AT
+        echo "secs=$(( $(date +%s) - $2 ))"
+        echo "smartctl_calls=$(grep -c '^smartctl' "$1" 2>/dev/null)"
+        echo "apt_calls=$(grep -c '^apt-get' "$1" 2>/dev/null)"
+    }
+    touch /var/lib/apt/lists/bk_Packages  # without a list apt is not asked
+    # Beside it, the self-check on its own over what an agent leaves behind
+    # that knew nothing of updates yet: it has to ask apt by itself.
+    old=$(new_case "$kind" sc-oldcache)
+    warm_smart "$old"
+    (
         t0=$(date +%s)
-        run_agent sh "$d" sh-upd-warmcache PATH="/tmp/slowdisk:$PATH"
-        echo "secs=$(( $(date +%s) - t0 ))" > "$OUT/sh-upd-warmcache.time"
-        echo "smartctl_calls=$(cat /tmp/slowdisk.log 2>/dev/null | wc -l)" >> "$OUT/sh-upd-warmcache.time"
-        facts sh "$d" sh-upd-warmcache
-    fi
+        interp=bash; [ "$kind" = sh ] || interp=python3
+        BK_SLOW_LOG="/tmp/slow-$kind-old.log" PATH="/tmp/slowdisk:$PATH" BK_UPDATE_SELFCHECK=1 timeout 60 \
+            "$interp" "$old/$f" --selfcheck > "$OUT/$kind-sc-oldcache.stdout" 2> "$OUT/$kind-sc-oldcache.stderr" < /dev/null
+        { echo "rc=$?"; timing "/tmp/slow-$kind-old.log" "$t0"; } > "$OUT/$kind-sc-oldcache.time"
+    ) & old_pid=$!
+    d=$(new_case "$kind" upd-warmcache)
+    warm_smart "$d"
+    scenario "{\"update\":{\"agent_type\":\"$atype\",\"version\":\"9.9.9\",\"file\":\"$kind-good\"}}"
+    t0=$(date +%s)
+    run_agent "$kind" "$d" "$kind-upd-warmcache" PATH="/tmp/slowdisk:$PATH" BK_SLOW_LOG="/tmp/slow-$kind.log"
+    timing "/tmp/slow-$kind.log" "$t0" > "$OUT/$kind-upd-warmcache.time"
+    facts "$kind" "$d" "$kind-upd-warmcache"
+    wait "$old_pid"
+    rm -f /var/lib/apt/lists/bk_Packages
 
     # Not enough room beside the agent for the new file and a copied .prev:
     # refused before anything is written (a tmpfs of a few hundred kB).

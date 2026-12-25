@@ -81,11 +81,12 @@ In this order:
    `agent_version` is the offered version. Without the variable the flag
    exits 2 and does nothing else, so it cannot turn an installed agent into
    one that quietly stopped reporting. `agent.sh`, `agent.py` and `agent.ps1`
-   collect and build their payload in it (state writes off, nothing sent;
-   `agent.ps1` allows 60 s for Windows PowerShell and CIM; `agent.sh` hands
-   it a copy of its SMART/discovery cache, so slow disks cannot use up the
-   minute); the OpenWrt agent answers with its identity only, because a full
-   collection needs its run lock.
+   collect and build their payload in it, with state writes off and nothing
+   sent. `agent.ps1` allows 60 s for Windows PowerShell and CIM. `agent.sh`
+   and `agent.py` hand it a copy of what they keep for a day, so slow disks
+   or a hung package manager cannot use up the minute. The OpenWrt agent
+   answers with its identity only, because a full collection needs its run
+   lock.
 6. **Room, flush, swap.** The new file is written in the script's own
    directory (free space checked first; `agent.ps1` wants twice its own
    size) and flushed to disk. The old file is kept as `<script>.prev`, and a rename in the same
@@ -144,6 +145,8 @@ restarts the count instead of ending it) and the list
   `agent.sh` and `agent.py` also refuse a systemd unit of another type
   (`.target`, `.mount`, `.socket`, `.timer` and the like): `restart_service`
   restarts a service, and `poweroff.target` is not one.
+- `agent.sh` and `agent.py` restart only what `RESTART_SERVICES` names (see
+  "Which services may be restarted" below). Without that line it is nothing.
 
 A refused action is reported to the dashboard as failed, with the reason.
 
@@ -153,6 +156,54 @@ this code is the first one carrying the end line: agents already in the field
 do not look for it and take that release like any other, and from then on
 every agent accepts only files that have it. How a release reaches the
 hosting, and the one-time canary it needs: "Releasing and deployment" below.
+
+### Which services may be restarted (`agent.sh`, `agent.py`)
+
+The list is in the server's own `agent.cfg`, so nobody who gets into the
+dashboard can add to it. Everything here is off by default:
+
+```sh
+REMOTE_ACTIONS_ENABLED="1"
+ALLOWED_ACTIONS="restart_service"
+RESTART_SERVICES="teamspeak, nginx"
+```
+
+Keep the `ALLOWED_ACTIONS` line: without it a reboot of the server is allowed
+as well. The names are those `systemctl status NAME` takes, or the names of
+init scripts on a server without systemd, ten at most. The report then says
+for each of them what state it is in: `active`, `reloading`, `inactive`,
+`failed`, `activating`, `deactivating`, `masked` or `missing`, and `null` when
+that cannot be told. The dashboard offers exactly these names.
+
+After a restart the agent waits five seconds and looks again. A service that
+started and fell over is reported as failed, and so is a restart that does not
+end within two minutes. The Docker variant offers nothing, because it does not
+see the services of the host.
+
+What systemd can do itself, let it do: with `Restart=on-failure` in the unit a
+crashed service is back in seconds and nobody has to notice.
+
+### What waits to be updated (`agent.sh`, `agent.py`)
+
+Both agents say how many packages wait for an update, how many of those are
+security fixes, how old the package lists are and whether the server installs
+updates by itself. They only ask. An agent never downloads a list, never
+installs a package and never waits for another package manager's lock.
+
+| System | Asked | Security fixes | Installs by itself |
+|---|---|---|---|
+| Debian, Ubuntu | `apt-get -s dist-upgrade` | the same simulation with the security suite first | `unattended-upgrades`, by the settings apt has in force and its timer |
+| RHEL, Rocky, Alma, Fedora | `dnf -C check-update` | `--security`, where the base repository publishes advisories | `dnf-automatic`, when it is told to apply updates |
+| Alpine | `apk --no-network version` | not known | not known |
+
+What cannot be known is `null`, never `0`. A server that has no package lists,
+or lists nobody refreshes, is not an updated one. Any other package manager
+sends no block at all, and so does the Docker variant, whose packages are the
+container's.
+
+The answer is kept for `HEAVY_OP_INTERVAL_HOURS`. When packages, lists or
+settings change in the meantime, the agent asks again within ten minutes, so
+a server updated by hand is not called outdated until the next day.
 
 ### Optional packages on OpenWrt, and what each one unlocks
 

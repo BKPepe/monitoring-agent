@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # agent.sh and agent.py with a plain --dry-run on Ubuntu 24.04, Alpine 3.24
-# (busybox ps/awk/df) and Rocky 9, twice each, asserted by
-# assert_real_payload.py. Debian is run_linux_e2e.sh's. Needs docker and
+# (busybox ps/awk/df) and Rocky 9, twice each and once more with package
+# lists, asserted by assert_real_payload.py. Debian is run_linux_e2e.sh's. Needs docker and
 # python3 on the host.
 #
 #   run_linux_distros.sh [ubuntu|alpine|rocky|all]    (default: all)
@@ -37,8 +37,8 @@ for d in $distros; do
     cleanup_img="bk-distro-$d"
     docker run --rm --name "$prefix-$d" -v "$work:/work" -v "$here/linux-distros:/harness:ro" \
         "bk-distro-$d" sh /harness/run-in-container.sh "$d"
-    printf 'linux-bash %s\n' "${d}_sh2" "${d}_sh1" >> "$work/out/payload_runs.txt"
-    printf 'linux-python %s\n' "${d}_py2" "${d}_py1" >> "$work/out/payload_runs.txt"
+    printf 'linux-bash %s\n' "${d}_sh2" "${d}_sh1" "${d}_sh3" >> "$work/out/payload_runs.txt"
+    printf 'linux-python %s\n' "${d}_py2" "${d}_py1" "${d}_py3" >> "$work/out/payload_runs.txt"
     python3 "$here/assert_real_payload.py" "$d" "$work/out" || rc=1
 done
 # Its own checks passed: golden.py update takes a kept out/ only with this

@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "bash",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "os": "Debian GNU/Linux 12 (bookworm)",
   "cpu": 96.3,
   "cpu_steal": 0.0,
@@ -115,6 +115,23 @@
   "kernel": "6.6.0",
   "timezone": "Etc/UTC",
   "reboot_required": false,
+  "updates": {
+    "manager": "apt",
+    "pending": 28,
+    "security": 25,
+    "listed_at": 1798135939,
+    "auto": false
+  },
+  "restart_services": [
+    {
+      "name": "teamspeak",
+      "state": "active"
+    },
+    {
+      "name": "nginx",
+      "state": "missing"
+    }
+  ],
   "cloud_provider": null,
   "tcp_retrans": 0,
   "conntrack_count": 0,

@@ -9,7 +9,7 @@ param(
     [switch]$SelfCheck
 )
 
-$AGENT_VERSION = "0.1.2"
+$AGENT_VERSION = "0.1.3"
 
 # -SelfCheck is the self-update's behaviour gate: before a downloaded copy may
 # replace this file, the updater runs it with -SelfCheck, and it has to collect,
@@ -792,9 +792,12 @@ try {
 }
 
 # --- Běžící procesy (unikátní názvy) ---
-$processes = @()
+# null until they were listed, as with the ports: the agent is a process itself,
+# so an empty list would only say that nobody looked.
+$processes = $null
 try {
-    $processes = Get-Process | Select-Object -ExpandProperty ProcessName -Unique
+    $names = @(Get-Process | Select-Object -ExpandProperty ProcessName -Unique)
+    if ($names.Count -gt 0) { $processes = $names }
 } catch {}
 
 # --- TeamSpeak proces (PID/CPU/RAM/vlákna/handles) ---
@@ -962,7 +965,7 @@ $payload = @{
     smart = $smart
     # null stays null (nothing could tell); @($null) would send [null].
     ports = $(if ($null -eq $ports) { $null } else { @($ports) })
-    processes = @($processes)
+    processes = $processes
     ts3_process = $ts3Process
     zombie_count = $null
     top_cpu_processes = @($topCpuProcesses)
@@ -1144,4 +1147,4 @@ if ($AUTO_UPDATE -eq "1" -and $response -and $response.update_available -eq $tru
 Write-AgentLog "Hotovo."
 # The updater requires this to be the file's last line (Test-AgentSentinel).
 # It carries the same version as $AGENT_VERSION; bump both together.
-# bk-agent-end 0.1.2
+# bk-agent-end 0.1.3

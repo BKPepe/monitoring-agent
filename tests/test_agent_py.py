@@ -2,7 +2,8 @@
 """Unit tests for agent.py's security rules: the digits gate, the shared
 service-name rule, the single-use nonce store, the version order, the
 end-of-file sentinel, the --selfcheck contract, the self-update swap and the
-probation rollback. Every test imports a fresh copy of agent.py from a
+probation rollback. And for what it says about waiting updates, on the made-up
+servers it shares with agent.sh (linux/fixtures/updates). Every test imports a fresh copy of agent.py from a
 temporary directory, so the markers it writes next to "itself" stay there.
 
     python3 -m unittest discover -s tests -p 'test_agent_py.py' -v
@@ -17,6 +18,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +27,7 @@ import unittest
 import unittest.mock
 import uuid
 
+UPDATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "linux", "fixtures", "updates")
 AGENT_SRC = os.environ.get("BK_AGENT_PY") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vps-agent", "agent.py")
 
 
@@ -107,6 +110,42 @@ class Rules(AgentTestCase):
         self.assertFalse(ok('{"agent_type":"python","agent_version":"0.1.4","payload":{"version":"0.1.3"}}\n', "0.1.4"))
         self.assertFalse(ok('{"agent_type":"python","agent_version":"0.1.4"\n', "0.1.4"))
         self.assertFalse(ok('["python","0.1.4"]\n', "0.1.4"))
+
+
+class Processes(AgentTestCase):
+    # An empty list counted as "none of the watched processes runs".
+    def test_a_list_nobody_read_is_null(self):
+        for listing in ({"return_value": ["self", "net"]}, {"side_effect": OSError("no /proc")}):
+            with unittest.mock.patch("os.listdir", **listing):
+                self.assertIsNone(self.agent.get_running_processes())
+                self.assertIsNone(self.agent.get_process_snapshot()[0])
+
+    def test_ports_nobody_read_are_null(self):
+        head = "  sl  local_address rem_address   st\n"
+        listens = head + "   0: 00000000:01BB 00000000:0000 0A 00000000:00000000\n   1: 0100007F:0016 0200007F:9C40 01\n"
+        for name, there, files, want in (
+                ("listed", True, unittest.mock.mock_open(read_data=listens), [443]),
+                ("nothing listens", True, unittest.mock.mock_open(read_data=head), []),
+                ("not readable", True, unittest.mock.Mock(side_effect=OSError("denied")), None),
+                ("a line of nonsense", True, unittest.mock.mock_open(read_data=head + "0: nonsense x 0A\n"), None),
+                ("no such files", False, unittest.mock.mock_open(read_data=listens), None)):
+            with self.subTest(name), unittest.mock.patch("os.path.exists", return_value=there), \
+                    unittest.mock.patch("builtins.open", files):
+                self.assertEqual(self.agent.get_listening_ports(), want)
+
+    @unittest.skipUnless(sys.platform == "linux", "a whole report needs /proc")
+    def test_the_report_says_null_and_gets_through(self):
+        self.assertIn("python3", " ".join(self.agent.get_running_processes()))
+        for names, want in ((None, None), (["b", "a"], ["b", "a"])):
+            out = io.StringIO()
+            with unittest.mock.patch.object(self.agent, "get_running_processes", return_value=names), \
+                    unittest.mock.patch.object(self.agent, "get_listening_ports", return_value=names and [22]), \
+                    unittest.mock.patch.object(sys, "argv", ["agent.py", "--dry-run"]), \
+                    unittest.mock.patch("sys.stdout", out):
+                self.agent.main()
+            report = json.loads(out.getvalue())
+            self.assertEqual([report["processes"], report["ports"]], [want, names and [22]])
+            self.assertIsInstance(report["discovered_services"], list)
 
 
 class StateDirFallback(unittest.TestCase):
@@ -199,7 +238,109 @@ class SmartProbe(AgentTestCase):
         self.assertEqual(self.probe(['sda'], {'sda': ('SMART overall-health: PASSED', 0)}), ("OK", True))
 
 
+class WaitingUpdates(AgentTestCase):
+    KEYS = ("manager", "pending", "security", "listed_at", "auto")
+
+    def host(self, *tokens):
+        d = tempfile.mkdtemp(prefix="host.", dir=self.dir)
+        subprocess.run(["sh", os.path.join(UPDATES, "host.sh"), d, *tokens], check=True)
+        return d
+
+    def on(self, d):
+        """The host's own tools and nothing else in PATH."""
+        return unittest.mock.patch.dict(os.environ, {"PATH": os.path.join(d, "bin")})
+
+    def test_every_made_up_server(self):
+        with open(os.path.join(UPDATES, "cases.txt"), encoding="utf-8") as f:
+            cases = [[x.strip() for x in line.split("|")] for line in f if line.strip() and not line.startswith("#")]
+        self.assertGreater(len(cases), 40)
+        for label, tokens, want in cases:
+            with self.subTest(label):
+                d = self.host(*tokens.split())
+                with self.on(d):
+                    got = self.agent._probe_updates(os.path.join(d, "root"))
+                want = dict(zip(self.KEYS, (json.loads(w) if w[0] in "0123456789tf" else w for w in want.split())))
+                want = {k: None if v == "-" else v for k, v in want.items()}
+                self.assertEqual(got, want or None)
+                self.assertFalse(os.path.exists(os.path.join(d, "violations")), "asked for more than an answer")
+
+    def test_when_it_asks_again(self):
+        root = os.path.join(self.host("debian", "lists"), "root")
+        status = os.path.join(root, "var/lib/dpkg/status")
+        now = 1800000000
+        os.utime(status, (now - 5000, now - 5000))
+        due = lambda ago: self.agent._updates_due(now - ago, now, root)
+        self.assertEqual([due(x) for x in (0, 599, 4000, 86399)], [False] * 3 + [True], "asked before the last change")
+        os.utime(status, (now - 100000, now - 100000))
+        for name in ("etc", "etc/apt", "etc/apt/apt.conf.d"):
+            os.makedirs(os.path.join(root, name), exist_ok=True)
+        os.utime(os.path.join(root, "etc/apt/apt.conf.d"), (now - 100000, now - 100000))
+        self.assertEqual([due(x) for x in (0, 600, 86399)], [False] * 3, "nothing has changed")
+        self.assertEqual([due(x) for x in (86400, -60)], [True, True], "a day old, or from the future")
+        with unittest.mock.patch.object(self.agent, "HEAVY_OP_INTERVAL_HOURS", 0):
+            self.assertEqual([due(3599), due(3600)], [False, True], "zero hours is one, not every run")
+        # Installed by hand, five minutes ago: too soon after the last answer
+        # to ask again, then due whichever of the files says so.
+        os.utime(status, (now - 300, now - 300))
+        self.assertEqual([due(x) for x in (500, 600)], [False, True])
+        for name in ("var/lib/apt/lists", "etc/apt/apt.conf.d"):
+            os.utime(status, (now - 100000, now - 100000))
+            self.assertFalse(due(3600), name)
+            os.utime(os.path.join(root, name), (now - 300, now - 300))
+            self.assertTrue(due(3600), name)
+            os.utime(os.path.join(root, name), (now - 100000, now - 100000))
+        for damaged in (None, "1800000000", 1.5, True, [1]):
+            self.assertTrue(self.agent._updates_due(damaged, now, root), repr(damaged))
+
+    def test_the_answer_is_kept_and_cleaned(self):
+        block = {"manager": "apt", "pending": 4, "security": 3, "listed_at": 1700000000, "auto": True}
+        cache = os.path.join(self.dir, "vps_agent_updates_cache.json")
+        ask = unittest.mock.Mock(return_value=block)
+        with unittest.mock.patch.object(self.agent, "_probe_updates", ask):
+            self.assertEqual([self.agent.get_updates(), self.agent.get_updates()], [block, block])
+            self.assertEqual(ask.call_count, 1)
+            # What another version may have left there.
+            for left in ("", "[]", "{", '{"asked_at": 1}', '{"updates": {"manager": "apt"}}'):
+                with open(cache, "w") as f:
+                    f.write(left)
+                self.assertEqual(self.agent.get_updates(), block, left)
+            ask.reset_mock()
+            now = int(time.time())
+            for kept, want in (
+                    ({"manager": "zypper", "pending": 1}, None), ("apt 4 3", None), (None, None),
+                    ({"manager": "apt", "pending": "4", "security": -1, "listed_at": 1.5, "auto": "yes", "more": 1},
+                     {"manager": "apt", "pending": None, "security": None, "listed_at": None, "auto": None})):
+                with open(cache, "w") as f:
+                    json.dump({"asked_at": now, "updates": kept}, f)
+                self.assertEqual(self.agent.get_updates(), want, repr(kept))
+            self.assertEqual(ask.call_count, 0)
+
+    def test_nothing_is_asked_where_it_cannot_be_kept_or_is_not_the_host(self):
+        ask = unittest.mock.Mock(return_value={"manager": "apt"})
+        with unittest.mock.patch.object(self.agent, "_probe_updates", ask):
+            with unittest.mock.patch.object(self.agent.os, "access", lambda *a: False):
+                self.assertIsNone(self.agent.get_updates())
+            with unittest.mock.patch.object(self.agent, "DOCKER_MODE", True):
+                self.assertIsNone(self.agent.get_updates())
+        self.assertEqual(ask.call_count, 0)
+
+    def test_a_tool_that_hangs_gives_nothing(self):
+        d = self.host("debian")
+        with open(os.path.join(d, "bin", "apt-get"), "w") as f:
+            f.write("#!/bin/sh\nexec /bin/sleep 20\n")
+        with self.on(d):
+            t0 = time.time()
+            self.assertEqual(self.agent._ask(["apt-get"], 1), (None, ""))
+            self.assertLess(time.time() - t0, 10)
+            self.assertEqual(self.agent._ask(["no-such-tool"], 1), (None, ""))
+
+
 class NonceGate(AgentTestCase):
+    def setUp(self):
+        super().setUp()
+        self.agent.REMOTE_ACTIONS_ENABLED = True
+        self.agent.RESTART_SERVICES = "nginx"
+
     def gate(self, nonce="abc123", act_type="restart_service", svc="nginx", now=None):
         return self.agent._action_gate(act_type, nonce, svc, int(time.time()) if now is None else now)
 
@@ -232,6 +373,130 @@ class NonceGate(AgentTestCase):
         self.assertIn("název služby", self.gate(nonce="n4", svc="../../tmp/x"))
         self.assertIn("název služby", self.gate(nonce="n5", svc="-H"))
         self.assertIn("není služba", self.gate(nonce="n6", svc="poweroff.target"))
+        self.assertIn("RESTART_SERVICES", self.gate(nonce="n7", svc="nginx.service"))
+        self.assertIsNone(self.gate(nonce="n8", act_type="reboot_server", svc=""))
+
+
+class RestartServices(AgentTestCase):
+    """What a remote restart may touch, and how it went."""
+
+    def setUp(self):
+        super().setUp()
+        self.agent.REMOTE_ACTIONS_ENABLED = True
+        self.agent.INIT_DIR = os.path.join(self.dir, "init.d")
+        os.mkdir(self.agent.INIT_DIR)
+        self.agent.SYSTEMD_DIR = os.path.join(self.dir, "systemd")
+        self.slept = []
+        patch = unittest.mock.patch.object(self.agent.time, "sleep", self.slept.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def script(self, name, text):
+        path = os.path.join(self.agent.INIT_DIR, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(path, 0o755)
+        return path
+
+    def systemctl(self, show="", restart=0, show_rc=0):
+        """A systemd host whose systemctl gives these answers. Its questions
+        are kept in self.asked."""
+        os.makedirs(self.agent.SYSTEMD_DIR, exist_ok=True)
+        self.asked = []
+
+        def ask(cmd, timeout=20):
+            self.asked.append(cmd)
+            return show_rc, show
+        self.agent._ask = ask
+        self.agent.subprocess = types.SimpleNamespace(
+            call=lambda cmd, **kw: (self.asked.append(cmd), restart)[1],
+            DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+
+    def test_the_list(self):
+        self.agent.RESTART_SERVICES = "teamspeak, nginx,,nginx;teamspeak nginx  my@1.service poweroff.target ../x"
+        self.assertEqual(self.agent.restart_names(), ["teamspeak", "nginx", "my@1.service"])
+        self.agent.RESTART_SERVICES = ",".join(f"s{i}" for i in range(12))
+        self.assertEqual(self.agent.restart_names(), [f"s{i}" for i in range(10)])
+        for key, value in (("REMOTE_ACTIONS_ENABLED", False), ("DOCKER_MODE", True), ("RESTART_SERVICES", ""),
+                           ("ALLOWED_ACTIONS", "reboot_server"), ("ALLOWED_ACTIONS", "")):
+            with self.subTest(key), unittest.mock.patch.object(self.agent, key, value):
+                self.assertEqual(self.agent.restart_names(), [])
+                self.assertIsNone(self.agent.get_restart_services())
+
+    def test_the_list_is_read_from_agent_cfg_and_the_environment(self):
+        with unittest.mock.patch.dict(os.environ, {"STATUS_RESTART_SERVICES": "from-env"}):
+            self.assertEqual(load_agent(self.dir).RESTART_SERVICES, "from-env")
+            with open(os.path.join(self.dir, "agent.cfg"), "w") as f:
+                f.write('RESTART_SERVICES="from-cfg, other"\n')
+            self.assertEqual(load_agent(self.dir).RESTART_SERVICES, "from-cfg, other")
+
+    def test_states_of_init_scripts(self):
+        for code, want in ((0, "active"), (1, "inactive"), (2, "inactive"), (3, "inactive"), (32, "failed"), (4, None)):
+            self.script("svc", f'[ "$1" = status ] && exit {code}\nexit 99\n')
+            self.assertEqual(self.agent.service_state("svc"), want, code)
+        os.chmod(os.path.join(self.agent.INIT_DIR, "svc"), 0o644)
+        os.mkdir(os.path.join(self.agent.INIT_DIR, "dir"))
+        self.assertEqual([self.agent.service_state(n) for n in ("svc", "dir", "gone")], ["missing"] * 3)
+
+    def test_states_of_systemd_units(self):
+        for show, want in (("LoadState=loaded\nActiveState=active\n", "active"), ("ActiveState=failed\nLoadState=loaded\n", "failed"),
+                           ("LoadState=not-found\nActiveState=inactive\n", "missing"), ("LoadState=masked\nActiveState=inactive\n", "masked"),
+                           ("LoadState=bad-setting\nActiveState=inactive\n", None), ("ActiveState=active\n", None), ("", None)):
+            self.systemctl(show)
+            self.assertEqual(self.agent.service_state("svc"), want, show)
+        self.assertEqual(self.asked, [["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "svc"]])
+        self.systemctl("LoadState=loaded\nActiveState=active\n", show_rc=1)
+        self.assertIsNone(self.agent.service_state("svc"))
+
+    def test_the_block_of_the_report(self):
+        self.agent.RESTART_SERVICES = "svc, gone"
+        self.script("svc", "exit 3\n")
+        self.assertEqual(self.agent.get_restart_services(),
+                         [{"name": "svc", "state": "inactive"}, {"name": "gone", "state": "missing"}])
+
+    def test_a_service_that_hangs_costs_the_report_one_wait(self):
+        self.agent.RESTART_SERVICES = "a, b, c"
+        clock = [100.0]
+
+        def slow(name):
+            clock[0] += 5
+            return None
+        self.agent.service_state = slow
+        with unittest.mock.patch.object(self.agent.time, "monotonic", lambda: clock[0]):
+            block = self.agent.get_restart_services()
+        self.assertEqual((clock[0], [s["state"] for s in block]), (105.0, [None] * 3))
+
+    def test_how_a_restart_went(self):
+        ok = "LoadState=loaded\nActiveState="
+        for show, code, want in ((ok + "active\n", 0, ("executed", "restartována a běží")), (ok + "reloading\n", 0, ("executed", "a běží")),
+                                 (ok + "failed\n", 0, ("failed", "nerozběhla (stav: failed)")),
+                                 (ok + "activating\n", 0, ("failed", "nerozběhla (stav: activating)")),
+                                 ("", 0, ("executed", "nejde zjistit")), (ok + "failed\n", 1, ("failed", "se nepodařil (stav: failed)")),
+                                 ("LoadState=not-found\n", 5, ("failed", "se nepodařil (stav: missing)")),
+                                 ("", 1, ("failed", "se nepodařil (stav: neznámý)"))):
+            self.systemctl(show, code)
+            self.slept.clear()
+            status, message = self.agent.restart_service("svc")
+            self.assertEqual(status, want[0], message)
+            self.assertIn(want[1], message)
+            self.assertEqual(self.asked[0], ["systemctl", "restart", "svc"])
+            self.assertEqual(self.slept, [5] if code == 0 else [], "a restart that went through is given time to fail")
+
+    def test_a_restart_of_an_init_script(self):
+        log = os.path.join(self.dir, "log")
+        self.script("svc", f'echo "$1" >> {log}\n')
+        self.assertEqual(self.agent.restart_service("svc")[0], "executed")
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ["restart", "status"])
+        self.assertEqual(self.agent.restart_service("gone"), ("failed", "Služba 'gone' na serveru není"))
+
+    def test_a_restart_that_never_ends(self):
+        self.systemctl()
+
+        def hang(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        self.agent.subprocess.call = hang
+        self.assertEqual(self.agent.restart_service("svc"), ("failed", "Restart služby 'svc' nedoběhl do dvou minut"))
 
 
 class RemoteAction(AgentTestCase):
@@ -240,17 +505,17 @@ class RemoteAction(AgentTestCase):
     def setUp(self):
         super().setUp()
         self.agent.AGENT_KEY = self.KEY
+        self.agent.REMOTE_ACTIONS_ENABLED = True
+        self.agent.RESTART_SERVICES = "nginx, broken"
         self.results = []
         self.calls = []
         self.agent.send_action_result = lambda i, s, m: self.results.append((i, s, m))
         self.agent.log_message = lambda msg: None
-        real = self.agent.subprocess
 
-        def fake_call(cmd, **kwargs):
-            self.calls.append(cmd)
-            return 0
-        self.agent.subprocess = types.SimpleNamespace(call=fake_call, DEVNULL=real.DEVNULL,
-                                                      TimeoutExpired=real.TimeoutExpired)
+        def restart(name):
+            self.calls.append(name)
+            return ("failed", "nerozběhla se") if name == "broken" else ("executed", "běží")
+        self.agent.restart_service = restart
 
     def body(self, ts=None, nonce="n0nce1", action="restart_service", svc="nginx", action_id=7, sig=None, raw=None):
         ts = int(time.time()) if ts is None else ts
@@ -264,7 +529,7 @@ class RemoteAction(AgentTestCase):
         body = self.body()
         self.agent.handle_remote_action(body)
         self.agent.handle_remote_action(body)
-        self.assertEqual(self.calls, [["systemctl", "restart", "nginx"]])
+        self.assertEqual(self.calls, ["nginx"])
         self.assertEqual([r[1] for r in self.results], ["executed", "failed"])
         self.assertIn("už byl použit", self.results[1][2])
 
@@ -290,6 +555,16 @@ class RemoteAction(AgentTestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.results[0][1], "failed")
         self.assertIn("není služba", self.results[0][2])
+
+    def test_a_service_off_the_list_is_refused_after_the_signature(self):
+        self.agent.handle_remote_action(self.body(svc="sshd"))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.results[0][1], "failed")
+        self.assertIn("RESTART_SERVICES", self.results[0][2])
+
+    def test_the_server_hears_how_it_went(self):
+        self.agent.handle_remote_action(self.body(svc="broken"))
+        self.assertEqual(self.results, [(7, "failed", "nerozběhla se")])
 
     def test_bad_signature_burns_no_nonce(self):
         self.agent.handle_remote_action(self.body(sig="00ff"))
@@ -567,10 +842,12 @@ class Probation(AgentTestCase):
 class SelfcheckGate(unittest.TestCase):
     """The mode itself, run as the updater runs it."""
 
-    def run_agent(self, env_extra):
-        import subprocess
+    def run_agent(self, env_extra, kept=None):
         d = tempfile.mkdtemp(prefix="bk-agent-sc.")
         self.addCleanup(shutil.rmtree, d, True)
+        for name, doc in (kept or {}).items():
+            with open(os.path.join(d, name), "w") as f:
+                json.dump(doc, f)
         path = os.path.join(d, "agent.py")
         shutil.copy(AGENT_SRC, path)
         env = dict(os.environ, **env_extra)
@@ -591,6 +868,16 @@ class SelfcheckGate(unittest.TestCase):
         self.assertEqual((doc["agent_type"], doc["payload"]["agent_type"]), ("python", "python"))
         self.assertEqual(doc["payload"]["agent_key"], "")
         self.assertEqual(files, ["agent.py"])
+
+    def test_it_takes_the_slow_answers_from_the_running_agent(self):
+        block = {"manager": "apt", "pending": 41, "security": 7, "listed_at": 1700000000, "auto": True}
+        kept = {"vps_agent_smart_cache.json": {"smart": "OK (kept)"},
+                "vps_agent_updates_cache.json": {"asked_at": int(time.time()), "updates": block}}
+        proc, files = self.run_agent({"BK_UPDATE_SELFCHECK": "1"}, kept)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)["payload"]
+        self.assertEqual((payload["smart"], payload["updates"]), ("OK (kept)", block))
+        self.assertEqual(files, ["agent.py"] + sorted(kept))
 
 
 if __name__ == "__main__":

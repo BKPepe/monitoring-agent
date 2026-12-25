@@ -7,12 +7,12 @@ second, parsers reading the right columns.
 
 | Script | What runs | Needs |
 | --- | --- | --- |
-| `run_linux_e2e.sh` | `agent.sh` and `agent.py` in Debian (real `/proc`, real `ps`), twice, the second run under load, against a stand-in TeamSpeak ServerQuery on 10011 (`linux/fake_ts3.py`) - and once more with `python3` made unusable, so the bash agent's `nc` transport is exercised too; a first run in cron's bare environment (`env -i PATH=/usr/bin:/bin`, a stub `/usr/sbin/zerotier-cli`) that must measure what an ordinary run measures; `agent.py`'s unit tests (`test_agent_py.py`); and the security cases (`linux/run-security-cases.sh` against `linux/fake_api.py`, asserted by `linux/assert_security.py`): non-numeric and leading-zero timestamps, bad service names and a systemd target, replayed and unstorable nonces, a bad signature, the `--selfcheck` gate, update refusals (sha, missing end line, truncated, failing self-check, older, same, no room) with the agent byte-identical, an update on a host whose disks hang (the self-check must use the warm SMART cache), a good update and the end of its probation, rollback after three refusals and after 30 silent runs, the rolled-back file still not downloaded two days later, the same version republished as other bytes taken, and the list of refused files (last 8, newest last) from `agent.sh`'s own functions | docker, python3 |
+| `run_linux_e2e.sh` | `agent.sh` and `agent.py` in Debian (real `/proc`, real `ps`), twice, the second run under load, against a stand-in TeamSpeak ServerQuery on 10011 (`linux/fake_ts3.py`) - and once more with `python3` made unusable, so the bash agent's `nc` transport is exercised too, a first run in cron's bare environment (`env -i PATH=/usr/bin:/bin`, a stub `/usr/sbin/zerotier-cli`) that must measure what an ordinary run measures, a `df` that never answers for the whole list (a network disk whose server is gone), which may cost the run seconds and must not keep the next one out, `agent.sh`'s and `agent.py`'s unit tests (`linux/agent_sh_units.sh`, `test_agent_py.py`), which share one table of made-up servers for the `updates` block (`linux/fixtures/updates`), and the security cases (`linux/run-security-cases.sh` against `linux/fake_api.py`, asserted by `linux/assert_security.py`): non-numeric and leading-zero timestamps, bad service names and a systemd target, replayed and unstorable nonces, a bad signature, a restart of a service that is not on the server's own list, one that fails, falls over at once or never ends (init scripts and a stand-in `systemctl`), the `--selfcheck` gate, update refusals (sha, missing end line, truncated, failing self-check, older, same, no room) with the agent byte-identical, an update on a host whose disks and `apt-get` hang (the self-check must use the running agent's caches, and give up on apt in time when an older version left none), a good update and the end of its probation, rollback after three refusals and after 30 silent runs, the rolled-back file still not downloaded two days later, the same version republished as other bytes taken, and the list of refused files (last 8, newest last) from `agent.sh`'s own functions | docker, python3 |
 | `cloudflare-agent.test.mjs` (`node --test tests/*.test.mjs`) | the Worker's cron and `/run` handlers against a stubbed `fetch`: the location it posts takes city and country from the colo, never from the trace's `loc` or the `/run` caller; runs before every Worker deploy | node 22+ |
 | `run_openwrt_e2e.sh` | `agent_openwrt.sh` in busybox (ash, busybox awk/sed) with canned `wg`, `mwan3`, `tc`, `uci`, `logread`, `iwinfo`, `hostapd_cli`, `iw`, `smartctl`, `df`, `nft`, `ubus`, `ping` and a logging `sha256sum` from `openwrt-stubs/bin` and a fake `/sys` + `/proc` from `openwrt-stubs/mkroot.sh`; six payload runs, then the scenario and hardening runs on canned server answers, including the self-update (end line, self-check, direction, swap, probation, rollback, a reboot inside the probation, the refused-file list on the flash: kept over a reboot, no expiry, a new sha of the same version taken, last 8) and the remote-action gates | docker, python3 |
 | `run_windows_e2e.sh` | `agent.ps1` in PowerShell 7 (Linux container, `windows/`): parser, UTF-8 BOM, end line, PSScriptAnalyzer's Windows PowerShell 5.1 compatibility rules, unit tests of functions cut out of the agent's own syntax tree, then 40-odd agent runs against `windows/mock_api.ps1` - dry run, `-SelfCheck`, remote-action gates, self-update refusals, swap, probation and rollback | docker |
 | `run_openwrt_real.sh [24.10\|master\|all]` | `agent_openwrt.sh` with a plain `--dry-run`, twice, in the official `openwrt/rootfs` x86_64 images (24.10.8 pinned, master floating) with ubus, procd, logd, netifd, fw4 and dnsmasq up (`openwrt-real/boot.sh`), asserted by `assert_real_payload.py` | docker, python3 |
-| `run_linux_distros.sh [ubuntu\|alpine\|rocky\|all]` | `agent.sh` and `agent.py` with a plain `--dry-run`, twice each, on Ubuntu 24.04, Alpine 3.24 (busybox `ps`/`awk`/`df`) and Rocky 9 (Python 3.9), each with only what the agents need installed (`linux-distros/*/Dockerfile`, base images pinned by digest); the same assertions | docker, python3 |
+| `run_linux_distros.sh [ubuntu\|alpine\|rocky\|all]` | `agent.sh` and `agent.py` with a plain `--dry-run`, twice each (the second time with two services allowed for a restart) and once more with package lists, on Ubuntu 24.04, Alpine 3.24 (busybox `ps`/`awk`/`df`) and Rocky 9 (Python 3.9), each with only what the agents need installed (`linux-distros/*/Dockerfile`, base images pinned by digest), the same assertions | docker, python3 |
 | `hw_smoke_selftest.sh` | `hw_smoke.sh` (below) against the OpenWrt 24.10.8 image standing in for a router over ssh on 127.0.0.1: a fresh router, a broken agent, a router that runs the agent, not OpenWrt. `hw_smoke.sh root@HOST` itself is for a real router and is never run by CI | docker, ssh, ssh-keygen, python3 |
 
 All of them end through `e2e_cleanup.sh`. The Linux and OpenWrt containers run
@@ -326,12 +326,13 @@ with nobody on it.
   `bk_cfg_uint`, taken from the agent, on this image's busybox ash.
 - **A value that is no JSON number (`wnum1`, `wjnum`).** One member the
   server's json_decode refuses voids the whole minute report. In `wnum1` the
-  modem (`badnum`) prints two RSRP values in one tag, 1.2.3, 007, a hex PCI,
-  a cell id ending in a dot and codes with a leading zero: each of them must
-  be null, the RSSI bound `&gt;=-51dBm` keeps its -51, and the payload must
-  load with a json as strict as the server's. `wjnum` runs `bk_uint`,
-  `bk_jnum` and `bk_xml_num`, taken from the agent, on this image's busybox
-  ash. The canonical runs pin RSSI, PCI and cell id as the modem printed them.
+  modem (`badnum`) prints two RSRP values in one tag, 1.2.3, 007, a hex PCI
+  and codes with a leading zero: each of them must be null, the RSSI bound
+  `&gt;=-51dBm` keeps its -51, and the payload must load with a json as
+  strict as the server's. `wjnum` runs `bk_uint`, `bk_jnum` and
+  `bk_xml_num`, taken from the agent, on this image's busybox ash. The
+  canonical runs pin RSSI and PCI as the modem printed them, and that the
+  number of the cell, which the modem prints too, is not sent.
 - **The token file of `--register` (`wreg1`).** A copy of the agent, since
   `--register` writes its cfg next to itself, registers through a `wget`
   put in front of the stubs. It files the `--post-file=` it was handed: a
@@ -528,16 +529,16 @@ Ubuntu and Rocky (`agent.sh`'s `dns_latency_ms`). `VARIES`: `temperature`,
 `cloud_provider` (the runner's DMI: Azure on GitHub), the resolver's
 latency, and `agent.py`'s `top_cpu_processes` (what used CPU in its sample).
 
-A CORE key one scope does not measure is a gap: a `NULL_OK` entry on a CORE
-key, stale when the CORE check passes. There is one:
+The images come without package lists, and every package manager answers
+"nothing to do" there, so `sh2` and `py2` must say that nothing is known of
+the updates. Then the harness downloads the lists (an agent never does), makes
+the agents' saved answers eleven minutes old and runs `sh3` and `py3`: both
+must notice the change by themselves, count what waits and say the same.
+`auto` is false there: the image has no tool that installs by itself.
 
-- **Alpine, `agent.sh`: `processes` and the top lists are `[]`, `zombie_count`
-  null.** Busybox `ps` has no `-o %cpu`, so
-  `ps -eo pid=,ppid=,stat=,%cpu=,rss=,comm=` fails and the agent sends empty
-  lists. `[]` is not an honest "unknown": on an Alpine host with monitored
-  processes the server would report every one of them as not running. It
-  should be null or be read from `/proc`; that is an open finding for the
-  agent, not something this harness hides.
+A CORE key one scope does not measure is a gap: a `NULL_OK` entry on a CORE
+key, stale when the CORE check passes. There is none now. Busybox `ps` has no
+`-o %cpu`, and `agent.sh` reads the same columns from `/proc` on Alpine.
 
 ### A real router: `hw_smoke.sh`
 

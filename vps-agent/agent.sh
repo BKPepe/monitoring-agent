@@ -25,9 +25,10 @@ AGENT_KEY="ZDE_VLOZTE_UNIKATNI_KLIC_Z_ADMINISTRACE"
 _env_remote_actions="$REMOTE_ACTIONS_ENABLED"
 _env_allowed_actions="$ALLOWED_ACTIONS"
 AUTO_UPDATE="0" # Nastavte na "1" pro povolení automatických aktualizací agenta ze serveru
-HEAVY_OP_INTERVAL_HOURS="24" # How often the expensive checks rerun (SMART, USB, service discovery)
+HEAVY_OP_INTERVAL_HOURS="24" # How often the expensive checks rerun (SMART, USB, service discovery, waiting updates)
 REMOTE_ACTIONS_ENABLED="0"   # "1" enables HMAC-signed remote actions from the server
 ALLOWED_ACTIONS="restart_service,reboot_server"
+RESTART_SERVICES=""          # The services restart_service may restart, comma-separated. Empty = none
 # ===========================
 
 # Numeric output must not depend on the host locale: with a comma-decimal
@@ -53,6 +54,7 @@ fi
 [ -n "$STATUS_HEAVY_OP_INTERVAL_HOURS" ] && HEAVY_OP_INTERVAL_HOURS="$STATUS_HEAVY_OP_INTERVAL_HOURS"
 [ -n "$STATUS_REMOTE_ACTIONS_ENABLED" ] && REMOTE_ACTIONS_ENABLED="$STATUS_REMOTE_ACTIONS_ENABLED"
 [ -n "$STATUS_ALLOWED_ACTIONS" ] && ALLOWED_ACTIONS="$STATUS_ALLOWED_ACTIONS"
+[ -n "$STATUS_RESTART_SERVICES" ] && RESTART_SERVICES="$STATUS_RESTART_SERVICES"
 
 # Načtení z externí konfigurace 'agent.cfg'
 ScriptPath=$(dirname "$(readlink -f "$0")" 2>/dev/null || dirname "$0")
@@ -76,6 +78,8 @@ if [ -f "$ScriptPath/agent.cfg" ]; then
                 REMOTE_ACTIONS_ENABLED="$val"
             elif [ "$key" = "ALLOWED_ACTIONS" ]; then
                 ALLOWED_ACTIONS="$val"
+            elif [ "$key" = "RESTART_SERVICES" ]; then
+                RESTART_SERVICES="$val"
             fi
         fi
     done < "$ScriptPath/agent.cfg"
@@ -127,14 +131,16 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.5"
+AGENT_VERSION="0.1.6"
 LOG_FILE="$ScriptPath/agent.log"
 # One state file for every between-run delta (CPU, disk I/O, network, forks,
 # TS3 CPU), written once per run next to the script. It used to be four files,
 # one of them in /tmp where it outlived reboots and produced negative deltas.
-# Plus one cache for the expensive checks (see HEAVY_OP_INTERVAL_HOURS).
+# Plus one cache for the expensive checks (see HEAVY_OP_INTERVAL_HOURS) and
+# one for what waits to be updated, which is also asked again after a change.
 STATE_FILE="$ScriptPath/agent.state"
 HEAVY_CACHE_FILE="$ScriptPath/agent-heavy.cache"
+UPDATES_CACHE_FILE="$ScriptPath/agent-updates.cache"
 BK_LOCK_FILE="$ScriptPath/.agent.lock"
 # Self-update bookkeeping sits next to the script itself and is named after
 # it, so agent.sh and agent.py installed in one directory never share a file.
@@ -181,7 +187,8 @@ for arg in "$@"; do
             echo ""
             echo "Konfigurace:"
             echo "  Cte nastaveni ze souboru agent.cfg nebo z promendych prostredi:"
-            echo "  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS"
+            echo "  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS,"
+            echo "  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES"
             exit 0
             ;;
         --version|-V)
@@ -230,6 +237,8 @@ if [ "$SELFCHECK" = "1" ]; then
     # good. The copy is what the new version reads on its first real run too.
     cp -p "$HEAVY_CACHE_FILE" "$BK_SC_DIR/agent-heavy.cache" 2>/dev/null || true
     HEAVY_CACHE_FILE="$BK_SC_DIR/agent-heavy.cache"
+    cp -p "$UPDATES_CACHE_FILE" "$BK_SC_DIR/agent-updates.cache" 2>/dev/null || true
+    UPDATES_CACHE_FILE="$BK_SC_DIR/agent-updates.cache"
     BK_LOCK_FILE="$BK_SC_DIR/.agent.lock"
     DRY_RUN="1"
     VERBOSE="0"
@@ -295,6 +304,24 @@ if command -v flock >/dev/null 2>&1; then
         flock -n 9 || { log_message "Predchozi beh jeste bezi, tento koncim."; exit 0; }
     fi
 fi
+
+# Asks a tool that may never answer, for SECONDS at most: df with a network
+# disk whose server is gone, or a stuck daemon. The run waited for it for ever
+# and held the lock above, so every later run ended at once and a healthy
+# server was reported DOWN. Inside $( ) it also closes the lock (descriptor 9)
+# there, so that what outlives a killed run does not turn the next one away.
+bk_ask() { # SECONDS COMMAND...
+    local secs="$1" rc
+    shift
+    [ "$BASH_SUBSHELL" -gt 0 ] && exec 9>&-
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@" 2>/dev/null
+        rc=$?
+        # 127 = nothing ran. BusyBox before 1.30 takes the seconds only after -t.
+        [ "$rc" -ne 127 ] && return "$rc"
+    fi
+    "$@" 2>/dev/null
+}
 
 # printf's %()T needs bash 4.2; older bash falls back to date (measured, not fabricated).
 bk_now() { printf '%(%s)T' -1 2>/dev/null || date +%s; }
@@ -480,7 +507,7 @@ load5=$(echo "$load_out" | awk '{print $2}')
 load15=$(echo "$load_out" | awk '{print $3}')
 
 # 3. HDD Usage (%)
-hdd=$(df -P / | tail -n 1 | awk '{print $5}' | tr -d '%')
+hdd=$(bk_ask 5 df -P / | tail -n 1 | awk '{print $5}' | tr -d '%')
 if [ -z "$hdd" ]; then
     # df selhal - nevime, ne "prazdny disk".
     hdd="null"
@@ -495,10 +522,17 @@ fi
 # sizes at all. Same output shape as agent_openwrt.sh on purpose.
 filesystems_json="[]"
 if command -v df >/dev/null 2>&1; then
-    df_out=$(df -PT 2>/dev/null) || df_out=""
     df_has_type=1
-    if [ -z "$df_out" ]; then
-        df_out=$(df -P 2>/dev/null)
+    df_out=$(bk_ask 5 df -PT)
+    df_rc=$?
+    if [ "$df_rc" = 124 ] || [ "$df_rc" = 143 ]; then
+        # The limit ended it (143 in busybox): one of the mounts does not
+        # answer. The machine's own disks still do, and -l asks only them.
+        # Busybox has no -l, what it printed until then has to do there.
+        log_message "df neodpovedel do 5 s, sitovy disk zrejme neni dostupny. Hlasim jen mistni disky."
+        df_local=$(bk_ask 5 df -PTl) && df_out="$df_local"
+    elif [ "$df_rc" != 0 ] || [ -z "$df_out" ]; then
+        df_out=$(bk_ask 5 df -P)
         df_has_type=0
     fi
     if [ -n "$df_out" ]; then
@@ -538,7 +572,7 @@ fi
 [ -z "$filesystems_json" ] && filesystems_json="[]"
 
 # 3.05 Inode Usage (%) - stejný df, jen s -i (inode počty místo bloků)
-inode_usage=$(df -iP / 2>/dev/null | tail -n 1 | awk '{print $5}' | tr -d '%')
+inode_usage=$(bk_ask 5 df -iP / | tail -n 1 | awk '{print $5}' | tr -d '%')
 inode_usage_json="null"
 # df prints a literal "-" in the IUse% column for a filesystem that reports no
 # inode total - btrfs always, some tmpfs mounts too. That is not a number, and
@@ -847,15 +881,22 @@ get_os_version() {
 }
 os_version=$(get_os_version)
 
-# 6. Listening ports - straight out of awk, joined once.
+# 6. Listening ports - straight out of awk, joined once. An empty list says
+# that nothing listens, and the server takes the services watched by a port
+# for DOWN on it. So it is null where the kernel's list cannot be read. cat
+# goes on past a file that is not there: awk stopped at the missing tcp6 of a
+# host without IPv6 and never read the UDP ports, TeamSpeak's voice port
+# among them.
 ports_json=""
-if [ -f /proc/net/tcp ]; then
-    ports_json=$(awk '
-    NR > 1 && ($4 == "0A" || $4 == "07") {
+ports_list_json="null"
+if [ -r /proc/net/tcp ]; then
+    ports_json=$(cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | awk '
+    $4 == "0A" || $4 == "07" {
         split($2, addr, ":"); hex = addr[2]; dec = 0;
         for (i = 1; i <= length(hex); i++) { dec = dec * 16 + index("0123456789abcdef", tolower(substr(hex, i, 1))) - 1 }
         if (dec > 0 && dec < 65536) print dec;
-    }' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | sort -un | awk '{ printf "%s%s", (n++ ? ", " : ""), $1 }')
+    }' | sort -un | awk '{ printf "%s%s", (n++ ? ", " : ""), $1 }')
+    ports_list_json="[$ports_json]"
 fi
 
 # 7. One process snapshot for everything below - the process list, zombies,
@@ -864,14 +905,42 @@ fi
 # spaces ("tmux: server") cannot shift the numeric columns.
 bk_ps_raw=$(ps -eo pid=,ppid=,stat=,%cpu=,rss=,comm= 2>/dev/null)
 
+# The same columns straight from the kernel, for busybox ps (Alpine), which
+# knows neither -e nor %cpu. DIR is /proc outside the unit tests. A name may
+# hold spaces and brackets, so it ends at the last ")". RSS is in pages there
+# and in KiB in ps. %cpu is ranked nowhere, "-" only keeps its place.
+bk_ps_from_proc() { # DIR
+    printf '%s\n' "$1"/[0-9]*/stat | awk -v page="$(getconf PAGESIZE 2>/dev/null)" '
+        BEGIN { if (page !~ /^[0-9]+$/ || page + 0 == 0) page = 4096 }
+        {
+            f = $0; line = ""
+            # A process gone since the list was made is skipped, not fatal.
+            if ((getline line < f) > 0 && line ~ /^[0-9]+ \(.*\) [A-Za-z] /) {
+                pid = line; sub(/ .*/, "", pid)
+                name = line; sub(/^[0-9]+ \(/, "", name); sub(/\)[^)]*$/, "", name)
+                gsub(/[^[:print:]]/, "?", name)
+                sub(/^.*\) /, "", line); split(line, a, " ")
+                if (a[1] == "Z") name = name " <defunct>"
+                printf "%s %s %s - %.0f %s\n", pid, a[2], a[1], a[22] * page / 1024, name
+            }
+            close(f)
+        }'
+}
+[ -n "$bk_ps_raw" ] || bk_ps_raw=$(bk_ps_from_proc /proc)
+
 process_list=""
+# null until something listed them. The agent is a process itself, so an empty
+# list would only say that nobody looked, and the server took it for "none of
+# the watched processes runs".
+processes_json="null"
 zombie_count_json="null"
 if [ -n "$bk_ps_raw" ]; then
     process_list=$(printf '%s\n' "$bk_ps_raw" | awk '
         { name = $6; for (i = 7; i <= NF; i++) name = name " " $i; print name }' | sort -u | awk '
         { n = $0; gsub(/\\/, "\\\\", n); gsub(/"/, "\\\"", n); gsub(/[\t]/, " ", n);
           printf "%s\"%s\"", (c++ ? ", " : ""), n }')
-    # ps answered, so a count of zero zombies is a measurement here.
+    [ -z "$process_list" ] || processes_json="[$process_list]"
+    # The list is there, so a count of zero zombies is a measurement here.
     zombie_count_json=$(printf '%s\n' "$bk_ps_raw" | awk '$3 ~ /^Z/ { z++ } END { print (z ? z : 0) }')
 fi
 
@@ -1266,13 +1335,320 @@ else
 fi
 [ -z "$usb_devices_json" ] && usb_devices_json="null"
 
+# --- What waits to be updated ----------------------------------------------
+# Questions to the package manager's own lists and nothing more: no list is
+# fetched, no lock waited for, nothing installed. What cannot be known stays
+# empty and goes out as null, never as a zero: with no lists at all, every
+# one of these tools answers "nothing to do".
+# ROOT, the first argument, is empty outside the unit tests. 9>&- closes the
+# run lock for each tool: one that hangs must not keep the next runs out.
+bk_exists() { # GLOB: did it match anything
+    [ -e "$1" ]
+}
+bk_newest() { # FILE...: the latest change, unix time
+    stat -c %Y "$@" 2>/dev/null | sort -rn | head -n 1
+}
+
+# Packages a simulated upgrade would replace: Inst NAME [OLD] (NEW ORIGIN...).
+bk_apt_count() { # PATTERN-IN-THE-ORIGIN [APT-OPTION...]
+    local origin="$1" out
+    shift
+    out=$(timeout 20 apt-get -s -o Debug::NoLocking=1 "$@" dist-upgrade 2>/dev/null 9>&-) || return
+    printf '%s\n' "$out" | grep -ciE "^Inst [^ ]+ \[[^]]*\] \(.*$origin"
+}
+
+# true, false or nothing. The settings as apt reads all its files together,
+# one that is nowhere counts as 0 (see /usr/lib/apt/apt.systemd.daily).
+bk_apt_auto() {
+    local conf
+    command -v unattended-upgrade >/dev/null 2>&1 || { echo false; return; }
+    conf=$(timeout 5 apt-config shell up APT::Periodic::Unattended-Upgrade on APT::Periodic::Enable 2>/dev/null 9>&-) || return
+    case "$conf" in
+        *"on='0'"*|*"up='0'"*) echo false ;;
+        *"up='always'"*|*"up='"[1-9]*)
+            case "$(timeout 3 systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null 9>&-)" in
+                enabled) echo true ;;
+                disabled|masked) echo false ;;
+            esac ;;
+        *"up="*) ;;
+        *) echo false ;;
+    esac
+}
+
+bk_updates_apt() { # ROOT
+    local lists="$1/var/lib/apt/lists" pending="" security="" listed="" auto="" suite="" f
+    if bk_exists "$lists"/*_Packages*; then
+        # The directory moves when a new list came in, Ubuntu's stamp with
+        # every refresh that reached a source. The lists themselves carry the
+        # archive's date, and lists/partial moves even without a network.
+        listed=$(bk_newest "$lists" "$1/var/lib/apt/periodic/update-success-stamp")
+        pending=$(bk_apt_count "")
+        for f in "$lists"/*_dists_*-security_*Release; do
+            case "$f" in *-infra-security_*|*-apps-security_*) continue ;; esac  # Ubuntu Pro's own
+            bk_exists "$f" || break
+            suite="${f##*_dists_}"; suite="${suite%_*Release}"
+            break
+        done
+        # Asked on its own, with the security suite first: a fix that a newer
+        # ordinary version has overtaken is not in the list above as one.
+        if [ -n "$suite" ] && [ "$pending" = 0 ]; then security=0
+        elif [ -n "$suite" ] && [ -n "$pending" ]; then security=$(bk_apt_count ".*-security" -t "$suite")
+        fi
+    fi
+    [ -d "$1/run/systemd/system" ] && auto=$(bk_apt_auto)
+    echo "apt ${pending:--} ${security:--} ${listed:--} ${auto:--}"
+}
+
+# From the metadata already there (-C), and giving up at once when another
+# dnf holds the lock. 100 means updates. A long name wraps the line, so a
+# package is a line that starts with NAME.ARCH.
+bk_dnf_count() { # [DNF-OPTION...]
+    local out
+    out=$(timeout 20 dnf -C -q --setopt=exit_on_lock=1 check-update "$@" 2>/dev/null 9>&-)
+    case $? in
+        0) echo 0 ;;
+        100) printf '%s\n' "$out" | awk '/^Obsoleting/ {exit} /^[^ ]/ && $1 ~ /\./ {n++} END {print n + 0}' ;;
+    esac
+}
+
+# true, false or nothing. Only dnf-automatic-install always installs, the
+# others do what the settings say, and out of the box those only download.
+bk_dnf_auto() { # ROOT
+    local t known=""
+    for t in dnf-automatic-install dnf-automatic dnf5-automatic; do
+        case "$(timeout 3 systemctl is-enabled "$t.timer" 2>/dev/null 9>&-)" in
+            enabled)
+                if [ "$t" = dnf-automatic-install ] \
+                    || grep -qisE '^[[:space:]]*apply_updates[[:space:]]*=[[:space:]]*(yes|true|on|1)[[:space:]]*$' \
+                        "$1/etc/dnf/automatic.conf" "$1/etc/dnf/dnf5-plugins/automatic.conf"; then
+                    echo true
+                    return
+                fi
+                known=1 ;;
+            disabled|masked) known=1 ;;
+        esac
+    done
+    if [ -n "$known" ] || ! command -v dnf-automatic >/dev/null 2>&1; then echo false; fi
+}
+
+bk_updates_dnf() { # ROOT
+    local cache="$1/var/cache/dnf" pending="" security="" listed="" auto=""
+    [ -d "$1/var/cache/libdnf5" ] && cache="$1/var/cache/libdnf5"
+    if bk_exists "$cache"/*/repodata/*primary.xml*; then
+        # dnf touches this file each time the server confirms it is current.
+        listed=$(bk_newest "$cache"/*/repodata/*primary.xml*)
+        pending=$(bk_dnf_count)
+        # CentOS Stream publishes no advisories: "none" would be made up.
+        if [ "$pending" = 0 ]; then security=0
+        elif [ -n "$pending" ] && { bk_exists "$cache"/*base*/repodata/*updateinfo* \
+            || bk_exists "$cache"/updates-*/repodata/*updateinfo*; }; then
+            security=$(bk_dnf_count --security)
+        fi
+    fi
+    [ -d "$1/run/systemd/system" ] && auto=$(bk_dnf_auto "$1")
+    echo "dnf ${pending:--} ${security:--} ${listed:--} ${auto:--}"
+}
+
+bk_updates_apk() { # ROOT
+    local pending="" listed out
+    listed=$(bk_newest "$1"/var/cache/apk/APKINDEX.* "$1"/etc/apk/cache/APKINDEX.*)
+    # Without --no-network apk 3 fetches a missing or old index by itself.
+    if [ -n "$listed" ] && out=$(timeout 20 apk --no-network version -l '<' 2>/dev/null 9>&-); then
+        pending=$(printf '%s\n' "$out" | grep -c ' < ')
+    fi
+    echo "apk ${pending:--} - ${listed:--} -"
+}
+
+# "MANAGER PENDING SECURITY LISTED_AT AUTO", "-" for what is not known, or
+# nothing at all on a system with another package manager.
+bk_updates() { # ROOT
+    if [ -f "$1/etc/debian_version" ] && command -v apt-get >/dev/null 2>&1; then bk_updates_apt "$1"
+    elif [ -d "$1/var/lib/rpm" ] && command -v dnf >/dev/null 2>&1; then bk_updates_dnf "$1"
+    elif [ -f "$1/etc/alpine-release" ] && command -v apk >/dev/null 2>&1; then bk_updates_apk "$1"
+    fi
+}
+
+# Is it time to ask again: once per HEAVY_OP_INTERVAL_HOURS, and sooner when
+# something the answer depends on has changed - a server updated by hand must
+# not be called outdated for the rest of the day. An upgrade keeps writing
+# these files for minutes, so never within ten minutes of the last answer.
+# Zero hours is one: every minute is too often for two simulated upgrades.
+bk_updates_due() { # CACHE NOW HOURS ROOT
+    local at="" hours="$3" age f
+    [ -r "$1" ] && read -r at _ < "$1"
+    case "$at" in ''|*[!0-9]*) return 0 ;; esac
+    case "$hours" in ''|*[!0-9]*) hours=24 ;; esac
+    hours=$((10#$hours))
+    [ "$hours" -ge 1 ] || hours=1
+    age=$(($2 - 10#$at))
+    if [ "$age" -lt 0 ] || [ "$age" -ge $((hours * 3600)) ]; then return 0; fi
+    [ "$age" -lt 600 ] && return 1
+    for f in "$4"/var/lib/dpkg/status "$4"/var/lib/apt/lists "$4"/var/lib/apt/periodic/update-success-stamp \
+        "$4"/etc/apt/apt.conf.d "$4"/etc/apt/apt.conf.d/20auto-upgrades \
+        "$4"/var/lib/rpm/rpmdb.sqlite "$4"/var/lib/rpm/Packages "$4"/var/cache/dnf/*.solv \
+        "$4"/var/cache/libdnf5/*/repodata "$4"/etc/dnf/automatic.conf "$4"/etc/dnf/dnf5-plugins/automatic.conf \
+        "$4"/lib/apk/db/installed "$4"/var/cache/apk/APKINDEX.* "$4"/etc/apk/cache/APKINDEX.* \
+        "$4"/etc/systemd/system/timers.target.wants; do
+        [ "$f" -nt "$1" ] && return 0
+    done
+    return 1
+}
+
+# The block of the payload from a line of the cache, "ASKED_AT MANAGER ...".
+# Whatever the line holds, the result is JSON: a version that reads a cache
+# of another one must not build a payload the server refuses.
+bk_updates_json() { # LINE
+    local manager pending security listed auto v
+    read -r _ manager pending security listed auto _ <<< "$1"
+    case "$manager" in apt|dnf|apk) ;; *) echo null; return ;; esac
+    for v in pending security listed; do
+        [[ "${!v}" =~ ^(0|[1-9][0-9]{0,14})$ ]] || printf -v "$v" null
+    done
+    case "$auto" in true|false) ;; *) auto=null ;; esac
+    printf '{"manager": "%s", "pending": %s, "security": %s, "listed_at": %s, "auto": %s}\n' \
+        "$manager" "$pending" "$security" "$listed" "$auto"
+}
+
+updates_line=""
+[ -r "$UPDATES_CACHE_FILE" ] && read -r updates_line < "$UPDATES_CACHE_FILE"
+# An answer that cannot be kept would have to be asked for every minute.
+if bk_updates_due "$UPDATES_CACHE_FILE" "$now_ts" "$HEAVY_OP_INTERVAL_HOURS" "" \
+    && { : > "$UPDATES_CACHE_FILE.tmp"; } 2>/dev/null; then
+    updates_line="$now_ts $(bk_updates "")"
+    printf '%s\n' "$updates_line" > "$UPDATES_CACHE_FILE.tmp" && mv "$UPDATES_CACHE_FILE.tmp" "$UPDATES_CACHE_FILE"
+fi
+updates_json=$(bk_updates_json "$updates_line")
+
+# --- What a remote restart may touch -----------------------------------------
+# Shared by the four agents (agent.sh, agent.py, agent.ps1, agent_openwrt.sh):
+# 1-128 characters, a letter, digit or underscore first, then those and
+# "_ . @ $ -". No "/" or "\" (the name becomes part of a path run as root),
+# no leading "." (no "..") and no leading "-" (systemctl would read an
+# option). "@" is a systemd template instance, "$" a Windows one
+# (MSSQL$SQLEXPRESS). The "\$" below keeps "$-" from expanding to the
+# shell's option flags inside the pattern.
+bk_valid_service_name() {
+    case "$1" in
+        ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.@\$-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 128 ]
+}
+# restart_service restarts a service, not the machine. systemctl takes the
+# unit type from the suffix: "systemctl restart poweroff.target" (or
+# emergency.target, or a .mount) is a system-wide action that ALLOWED_ACTIONS
+# never allowed - reboot_server is an entry of its own. A name with no suffix
+# stays a service (systemctl adds ".service"), and so does "php8.2-fpm".
+bk_service_unit_ok() {
+    case "$1" in
+        *.target|*.mount|*.automount|*.socket|*.device|*.swap|*.path|*.timer|*.slice|*.scope) return 1 ;;
+    esac
+    return 0
+}
+
+# Sets restart_names to the services of RESTART_SERVICES, ten at most. The
+# list is this server's own word: the dashboard offers and restarts nothing
+# else. It is empty while remote actions or restart_service are off.
+bk_restart_names() {
+    local name names seen=","
+    restart_names=()
+    [ "$REMOTE_ACTIONS_ENABLED" = "1" ] || return 0
+    case ",$(printf '%s' "$ALLOWED_ACTIONS" | tr -d ' \t\r')," in *,restart_service,*) ;; *) return 0 ;; esac
+    IFS=$', \t' read -r -a names <<< "$RESTART_SERVICES"
+    for name in "${names[@]}"; do
+        case "$seen" in *",$name,"*) continue ;; esac
+        seen="$seen$name,"
+        if [ "${#restart_names[@]}" -lt 10 ] && bk_valid_service_name "$name" && bk_service_unit_ok "$name"; then
+            restart_names+=("$name")
+        elif [ -n "$name" ]; then
+            log_debug "RESTART_SERVICES: '$name' vynechávám (není to název služby, nebo jich je víc než deset)."
+        fi
+    done
+}
+
+# The state of a service in systemd's words: active, reloading, inactive,
+# failed, activating, deactivating, and masked or missing for one that cannot
+# be started. An init script knows active, inactive and failed (LSB, and 32
+# for a crash in OpenRC). Nothing when it cannot be told.
+bk_service_state() { # NAME
+    local out load=""
+    if [ -d /run/systemd/system ]; then
+        out=$(timeout 5 systemctl show -p LoadState -p ActiveState "$1" 2>/dev/null 9>&-) || return 0
+        [[ "$out" =~ LoadState=([a-z-]+) ]] && load="${BASH_REMATCH[1]}"
+        case "$load" in
+            loaded) [[ "$out" =~ ActiveState=([a-z-]+) ]] && echo "${BASH_REMATCH[1]}" ;;
+            not-found) echo missing ;;
+            masked) echo masked ;;
+        esac
+    elif bk_init_script "$1"; then
+        timeout 5 "/etc/init.d/$1" status >/dev/null 2>&1 9>&- < /dev/null
+        case $? in
+            0) echo active ;;
+            1|2|3) echo inactive ;;
+            32) echo failed ;;
+        esac
+    else
+        echo missing
+    fi
+    return 0
+}
+bk_init_script() { # NAME: -f as well as -x, a directory passes -x
+    [ -f "/etc/init.d/$1" ] && [ -x "/etc/init.d/$1" ]
+}
+
+# The block of the payload. The names passed bk_valid_service_name and the
+# states are lowercase words, so neither needs escaping.
+bk_restart_json() {
+    local name state out="" began=$SECONDS
+    for name in "${restart_names[@]}"; do
+        # One that hangs must not hold the report once for each of them.
+        state=""
+        [ $((SECONDS - began)) -ge 5 ] || state=$(bk_service_state "$name")
+        [ -n "$state" ] && state="\"$state\"" || state=null
+        out="$out${out:+, }{\"name\": \"$name\", \"state\": $state}"
+    done
+    if [ -n "$out" ]; then echo "[$out]"; else echo null; fi
+}
+
+# Restarts a service and sets act_status and act_text to how it went. An exit
+# code of 0 is half an answer: a service can start and end at once. The limit
+# is there because the run lock is held meanwhile. 9>&- closes that lock for
+# the child: a daemon started by an init script inherits open fds and would
+# otherwise hold it for as long as it lives. 143 is what BusyBox's timeout
+# leaves instead of 124.
+bk_restart_service() { # NAME
+    local rc state
+    act_status=failed
+    if [ -d /run/systemd/system ]; then
+        timeout 120 systemctl restart "$1" >/dev/null 2>&1 9>&- < /dev/null
+    elif bk_init_script "$1"; then
+        timeout 120 "/etc/init.d/$1" restart >/dev/null 2>&1 9>&- < /dev/null
+    else
+        act_text="Služba '$1' na serveru není"
+        return 0
+    fi
+    rc=$?
+    case $rc in 124|143) act_text="Restart služby '$1' nedoběhl do dvou minut"; return 0 ;; esac
+    [ "$rc" -ne 0 ] || sleep 5
+    state=$(bk_service_state "$1")
+    if [ "$rc" -ne 0 ]; then
+        act_text="Restart služby '$1' se nepodařil (stav: ${state:-neznámý})"
+        return 0
+    fi
+    case "$state" in
+        active|reloading) act_status=executed; act_text="Služba '$1' byla restartována a běží" ;;
+        '') act_status=executed; act_text="Služba '$1' byla restartována, její stav nejde zjistit" ;;
+        *) act_text="Služba '$1' se po restartu nerozběhla (stav: $state)" ;;
+    esac
+}
+bk_restart_names
+
 # 8. Sestavení JSON payloadu
 
 # --- Tailscale / ZeroTier / UPS (NUT) - vse null-safe, bez nastroje se neposila nic ---
 tailscale_up_json="null"
 tailscale_peers_json="null"
 if command -v tailscale >/dev/null 2>&1; then
-    ts_json=$(tailscale status --json 2>/dev/null)
+    ts_json=$(bk_ask 5 tailscale status --json)
     if [ -n "$ts_json" ]; then
         # `tailscale status --json` is indented ("BackendState": "Running") -
         # the old pattern without the space never matched, so this was always false.
@@ -1287,15 +1663,15 @@ zerotier_networks_json="null"
 if command -v zerotier-cli >/dev/null 2>&1; then
     # `grep -c` prints 0 on empty input, so a daemon that is down looked like
     # "0 networks"; the count is taken only when the CLI actually answered.
-    zt_out=$(zerotier-cli listnetworks 2>/dev/null) && zerotier_networks_json=$(printf '%s\n' "$zt_out" | grep -c " OK ")
+    zt_out=$(bk_ask 5 zerotier-cli listnetworks) && zerotier_networks_json=$(printf '%s\n' "$zt_out" | grep -c " OK ")
 fi
 
 ups_status_json="null"
 ups_battery_json="null"
 if command -v upsc >/dev/null 2>&1; then
-    ups_name=$(upsc -l 2>/dev/null | head -1)
+    ups_name=$(bk_ask 5 upsc -l | head -1)
     if [ -n "$ups_name" ]; then
-        ups_data=$(upsc "$ups_name" 2>/dev/null)
+        ups_data=$(bk_ask 5 upsc "$ups_name")
         ups_st=$(echo "$ups_data" | sed -n 's/^ups.status: //p' | head -1)
         # A whole percentage, as agent.py sends it: NUT reports "99.5", and
         # stripping every non-digit made that 995.
@@ -1372,8 +1748,8 @@ payload=$(cat <<EOF
   "io_accounting": $io_accounting_json,
   "uptime": $uptime,
   "smart": "$(json_str "$smart")",
-  "ports": [$ports_json],
-  "processes": [$process_list],
+  "ports": $ports_list_json,
+  "processes": $processes_json,
   "teamspeak_servers": [$ts3_json_list],
   "ts3_process": $ts3_process_json,
   "zombie_count": $zombie_count_json,
@@ -1383,6 +1759,8 @@ payload=$(cat <<EOF
   "kernel": "$(json_str "$sys_kernel")",
   "timezone": "$(json_str "$sys_timezone")",
   "reboot_required": $reboot_required_json,
+  "updates": $updates_json,
+  "restart_services": $(bk_restart_json),
   "cloud_provider": $cloud_provider_json,
   "tcp_retrans": $tcp_retrans_json,
   "conntrack_count": $conntrack_count_json,
@@ -1452,31 +1830,6 @@ else
     log_message "CHYBA: Není nainstalován ani 'curl' ani 'wget'. Nelze odeslat data."
     exit 1
 fi
-
-# Shared by the four agents (agent.sh, agent.py, agent.ps1, agent_openwrt.sh):
-# 1-128 characters, a letter, digit or underscore first, then those and
-# "_ . @ $ -". No "/" or "\" (the name becomes part of a path run as root),
-# no leading "." (no "..") and no leading "-" (systemctl would read an
-# option). "@" is a systemd template instance, "$" a Windows one
-# (MSSQL$SQLEXPRESS). The "\$" below keeps "$-" from expanding to the
-# shell's option flags inside the pattern.
-bk_valid_service_name() {
-    case "$1" in
-        ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.@\$-]*) return 1 ;;
-    esac
-    [ "${#1}" -le 128 ]
-}
-# restart_service restarts a service, not the machine. systemctl takes the
-# unit type from the suffix: "systemctl restart poweroff.target" (or
-# emergency.target, or a .mount) is a system-wide action that ALLOWED_ACTIONS
-# never allowed - reboot_server is an entry of its own. A name with no suffix
-# stays a service (systemctl adds ".service"), and so does "php8.2-fpm".
-bk_service_unit_ok() {
-    case "$1" in
-        *.target|*.mount|*.automount|*.socket|*.device|*.swap|*.path|*.timer|*.slice|*.scope) return 1 ;;
-    esac
-    return 0
-}
 
 if [ "$http_code" = "200" ]; then
     log_debug "OK: Statistiky úspěšně odeslány."
@@ -1552,6 +1905,10 @@ if [ "$http_code" = "200" ]; then
             svc_name=$(echo "$body" | sed -n 's/.*"service_name":"\([^"]*\)".*/\1/p')
             bk_valid_service_name "$svc_name" || { act_refused="neplatný název služby"; return 0; }
             bk_service_unit_ok "$svc_name" || { act_refused="'$svc_name' není služba (jednotka systemd jiného typu)"; return 0; }
+            case " ${restart_names[*]} " in
+                *" $svc_name "*) ;;
+                *) act_refused="služba '$svc_name' není v RESTART_SERVICES"; return 0 ;;
+            esac
         fi
         return 0
     }
@@ -1609,22 +1966,9 @@ if [ "$http_code" = "200" ]; then
                     case "$act_type" in
                         restart_service)
                             # svc_name was read and checked by bk_action_gate.
-                            if command -v systemctl >/dev/null 2>&1; then
-                                systemctl restart "$svc_name" 9>&- >/dev/null 2>&1 || true
-                                log_message "Restartována služba přes systemctl: $svc_name"
-                                send_action_result "$act_id" "executed" "Služba '$svc_name' restartována přes systemctl"
-                            elif [ -f "/etc/init.d/$svc_name" ] && [ -x "/etc/init.d/$svc_name" ]; then
-                                # -f as well as -x: a directory passes -x.
-                                # 9>&- closes the run lock for the child: a daemon
-                                # started by an init script inherits open fds and
-                                # would otherwise hold the lock for as long as it lives.
-                                /etc/init.d/"$svc_name" restart 9>&- >/dev/null 2>&1 || true
-                                log_message "Restartována služba přes init.d: $svc_name"
-                                send_action_result "$act_id" "executed" "Služba '$svc_name' restartována přes init.d"
-                            else
-                                log_message "VAROVÁNÍ: Služba '$svc_name' nenalezena nebo neni spustitelná."
-                                send_action_result "$act_id" "failed" "Služba '$svc_name' nenalezena nebo neni spustitelná"
-                            fi
+                            bk_restart_service "$svc_name"
+                            log_message "$act_text"
+                            send_action_result "$act_id" "$act_status" "$act_text"
                             ;;
                         reboot_server)
                             log_message "PROVÁDÍM REBOOT SERVERU DLE PODEPSANÉHO POKYNU..."
@@ -1780,7 +2124,7 @@ bk_self_update() {
     # nothing does not stop the update - the writes below then fail cleanly.
     self_kb=$(( $(wc -c < "$BK_SELF") / 1024 + 1 ))
     need_kb=$(( 2 * self_kb + 64 ))
-    free_kb=$(df -Pk "$ScriptPath" 2>/dev/null | awk 'NR == 2 {print $4}')
+    free_kb=$(bk_ask 5 df -Pk "$ScriptPath" | awk 'NR == 2 {print $4}')
     case "$free_kb" in
         ''|*[!0-9]*) ;;
         *)
@@ -1888,4 +2232,4 @@ if [ "$AUTO_UPDATE" = "1" ]; then
 fi
 
 log_message "Hotovo."
-# bk-agent-end 0.1.5
+# bk-agent-end 0.1.6

@@ -235,7 +235,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.15"
+AGENT_VERSION="0.1.16"
 LOG_FILE="/tmp/status-agent-openwrt.log"
 NET_STATE_FILE="/tmp/status-agent-openwrt-net.state"
 
@@ -4584,7 +4584,6 @@ lte_band="null"
 lte_carrier="null"
 lte_rssi="null"
 lte_pci="null"
-lte_cell_id="null"
 lte_bandwidth="null"
 lte_plmn="null"
 lte_connected="null"
@@ -4884,8 +4883,8 @@ elif [ "$lte_up" = "true" ] && [ "$lte_ipv4" != "null" ] && [ -n "$lte_ipv4" ]; 
                 '>='*|'<='*) _xr=${_xr#??} ;;
             esac
             # The unit after the last digit, one blank before it: dBm or dB,
-            # the two the modem prints; pci and cell_id carry none. Other
-            # letters are no unit, so a bare-hex 1234ABCD is null, not 1234.
+            # the two the modem prints, and pci carries none. Other letters
+            # are no unit, so a bare-hex 1234ABCD is null, not 1234.
             _xu=${_xr##*[0-9]}
             case "${_xu# }" in ''|dB|dBm) _xr=${_xr%"$_xu"} ;; *) _xr="" ;; esac
             bk_jnum "$_xr" || _xr=null
@@ -4900,7 +4899,8 @@ elif [ "$lte_up" = "true" ] && [ "$lte_ipv4" != "null" ] && [ -n "$lte_ipv4" ]; 
         bk_xml_num sinr; lte_sinr=$_xr
         bk_xml_num rssi; lte_rssi=$_xr
         bk_xml_num pci; lte_pci=$_xr
-        bk_xml_num cell_id; lte_cell_id=$_xr
+        # The modem also prints cell_id. It stays there: with the operator's
+        # code it says where the router stands, and nothing needs to know that.
         bk_xml_str plmn; lte_plmn=$_xr
         bk_xml_str dlbandwidth; lte_bandwidth=$_xr
 
@@ -6220,7 +6220,7 @@ fi
 
 # Sanitace všech numerických proměnných
 for var in cpu ram ram_total_mb ram_used_mb ram_available_mb ram_free_mb swap_pct entropy conntrack_pct upgradable_packages wifi_clients_count dhcp_leases_count dhcp_reservations_count dns_queries dns_cache_hits dns_cache_misses fw_accepted fw_dropped fw_rejected net net_ipv4_kbps net_ipv6_kbps hdd disk_io_write btrfs_errors load1 load5 load15 uptime_sec temperature wan_uptime sqm_download_kbps sqm_upload_kbps sqm_dropped sqm_ecn lte_rsrp lte_rsrq lte_sinr wan_reconnect_count wan_last_reconnect installed_packages log_errors_24h log_warnings_24h log_window_secs \
-        lte_rssi lte_pci lte_cell_id lte_conn_code lte_sim_code lte_service_code lte_sim_status_code lte_sim_pin_left; do
+        lte_rssi lte_pci lte_conn_code lte_sim_code lte_service_code lte_sim_status_code lte_sim_pin_left; do
     eval "val=\$$var"
     # bk_jnum instead of `echo | grep` - that was ~45 pipelines a run. A value
     # that is no JSON number (007, 1., 1.2.3) is null: one such member made
@@ -6463,7 +6463,6 @@ payload=$(cat <<EOF
   "lte_ipv4": $_jv_lte_ipv4,
   "lte_rssi": $lte_rssi,
   "lte_pci": $lte_pci,
-  "lte_cell_id": $lte_cell_id,
   "lte_bandwidth": $lte_bandwidth,
   "lte_plmn": $lte_plmn,
   "lte_rsrp": $lte_rsrp,
@@ -7453,4 +7452,4 @@ fi
 # download cut short, or a file of another version, stops there. It stays
 # the last line and changes together with AGENT_VERSION (the e2e harness
 # checks both).
-# bk-agent-end 0.1.15
+# bk-agent-end 0.1.16

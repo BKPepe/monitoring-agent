@@ -1,0 +1,48 @@
+# What agent.sh and agent.py must both say of the same server.
+# LABEL | TOKENS of host.sh | MANAGER PENDING SECURITY LISTED_AT AUTO
+# "-" is "not known", null in the payload. No answer: no block at all.
+apt: a new package is no update, a fix overtaken by a newer version is one | debian lists security | apt 4 3 1700000000 -
+apt: Ubuntu's stamp is newer than the lists | debian lists security stamp | apt 4 3 1700000500 -
+apt: Ubuntu Pro's suites are not the one to ask | debian lists security pro | apt 4 3 1700000000 -
+apt: nothing waits | debian lists security nothing-waits | apt 0 0 1700000000 -
+apt: no lists, although apt answers "nothing" | debian nothing-waits | apt - - - -
+apt: no lists, only a stamp of the last refresh | debian stamp nothing-waits | apt - - - -
+apt: no security suite among the sources | debian lists | apt 4 - 1700000000 -
+apt: no security suite and nothing waits | debian lists nothing-waits | apt 0 - 1700000000 -
+apt: broken dependencies | debian lists security broken | apt - - 1700000000 -
+apt auto: on | debian systemd unattended up=1 timer=apt-daily-upgrade.timer:enabled | apt - - - true
+apt auto: once a week | debian systemd unattended up=7 timer=apt-daily-upgrade.timer:enabled | apt - - - true
+apt auto: every time | debian systemd unattended up=always enable=1 timer=apt-daily-upgrade.timer:enabled | apt - - - true
+apt auto: the tool is not there | debian systemd up=1 timer=apt-daily-upgrade.timer:enabled | apt - - - false
+apt auto: the tool is there and nothing turns it on | debian systemd unattended timer=apt-daily-upgrade.timer:enabled | apt - - - false
+apt auto: turned off | debian systemd unattended up=0 timer=apt-daily-upgrade.timer:enabled | apt - - - false
+apt auto: everything periodic is off | debian systemd unattended up=1 enable=0 timer=apt-daily-upgrade.timer:enabled | apt - - - false
+apt auto: the timer is disabled | debian systemd unattended up=1 timer=apt-daily-upgrade.timer:disabled | apt - - - false
+apt auto: the timer is masked | debian systemd unattended up=1 timer=apt-daily-upgrade.timer:masked | apt - - - false
+apt auto: systemd does not say | debian systemd unattended up=1 | apt - - - -
+apt auto: a value that means nothing | debian systemd unattended up= timer=apt-daily-upgrade.timer:enabled | apt - - - -
+apt auto: the settings cannot be read | debian systemd unattended broken up=1 timer=apt-daily-upgrade.timer:enabled | apt - - - -
+apt auto: a container without systemd | debian unattended up=1 | apt - - - -
+dnf: a wrapped line is one package, an obsoleted one none | rocky meta advisories | dnf 3 2 1700000000 -
+dnf: nothing waits | rocky meta advisories nothing-waits | dnf 0 0 1700000000 -
+dnf: nothing waits, only something to obsolete | rocky meta advisories only-obsoletes | dnf 0 0 1700000000 -
+dnf: no metadata | rocky nothing-waits | dnf - - - -
+dnf: another dnf holds the lock | rocky meta advisories broken | dnf - - 1700000000 -
+dnf: no advisories, as in CentOS Stream | rocky meta | dnf 3 - 1700000000 -
+dnf: advisories of an added repository only | rocky meta epel | dnf 3 - 1700000000 -
+dnf 5 keeps its metadata elsewhere | rocky dnf5 | dnf 3 2 1700000000 -
+dnf auto: the installing timer | rocky systemd automatic apply=no timer=dnf-automatic-install.timer:enabled | dnf - - - true
+dnf auto: told to install | rocky systemd automatic apply=yes timer=dnf-automatic.timer:enabled | dnf - - - true
+dnf auto: only downloads | rocky systemd automatic apply=no timer=dnf-automatic.timer:enabled | dnf - - - false
+dnf auto: no settings, the default only downloads | rocky systemd automatic timer=dnf-automatic.timer:enabled | dnf - - - false
+dnf 5 auto: told to install | rocky systemd automatic apply5=yes timer=dnf-automatic.timer:alias timer=dnf5-automatic.timer:enabled | dnf - - - true
+dnf 5 auto: its timer is disabled | rocky systemd automatic apply5=yes timer=dnf-automatic.timer:alias timer=dnf5-automatic.timer:disabled | dnf - - - false
+dnf auto: the tool is not there | rocky systemd | dnf - - - false
+dnf auto: every timer disabled | rocky systemd automatic apply=yes timer=dnf-automatic.timer:disabled | dnf - - - false
+dnf auto: systemd does not say | rocky systemd automatic apply=yes | dnf - - - -
+dnf auto: a container without systemd | rocky automatic apply=yes | dnf - - - -
+apk: it says neither what is a security fix nor what would install it | alpine index systemd | apk 3 - 1700000000 -
+apk: nothing waits | alpine index nothing-waits | apk 0 - 1700000000 -
+apk: no index, although apk answers "nothing" | alpine nothing-waits | apk - - - -
+apk: it failed | alpine index broken | apk - - 1700000000 -
+another package manager | systemd |

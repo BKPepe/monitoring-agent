@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Asserts on the dry-run payloads of agent.sh and agent.py (two runs each)."""
 import json
+import os
 import sys
 
 out = sys.argv[1]
@@ -24,6 +25,13 @@ for kind in ("sh", "py"):
     check(f"{kind}: process list and top lists present", isinstance(r2["processes"], list) and r2["processes"] and isinstance(r2["top_ram_processes"], list) and r2["top_ram_processes"])
     check(f"{kind}: version reported", isinstance(r2.get("version"), str) and r2["version"] != "")
     check(f"{kind}: uptime and boot_time consistent", isinstance(r2["uptime"], int) and isinstance(r2["boot_time"], int))
+    check(f"{kind}: only what the server's own settings list is offered for a restart",
+          "restart_services" in r1 and r1["restart_services"] is None
+          and r2["restart_services"] == [{"name": "teamspeak", "state": "active"}, {"name": "nginx", "state": "missing"}])
+    # The image comes without package lists and without systemd, and apt
+    # answers "nothing to do" there: that is not zero updates.
+    check(f"{kind}: without package lists nothing is known of the updates",
+          r2.get("updates") == {"manager": "apt", "pending": None, "security": None, "listed_at": None, "auto": None})
 
 # TeamSpeak, asked over each transport the agents have.
 for kind, label in (("sh2", "bash agent via python3"), ("sh3", "bash agent via nc"), ("py2", "python agent")):
@@ -60,6 +68,24 @@ for kind in ("sh", "py"):
 for kind in ("sh", "py"):
     ups = json.load(open(f"{out}/{kind}_ups.json"))
     check(f"{kind}: UPS charge 99.5 is 99 %, status OL", ups.get("ups_battery_pct") == 99 and ups.get("ups_status") == "OL")
+
+# A network disk whose server is gone kept the run waiting for ever, with the
+# lock that turns the next runs away.
+def load(name):
+    text = open(f"{out}/{name}").read()
+    return json.loads(text) if text.startswith("{") else {}
+
+
+hang, after = load("sh_hang.json"), load("sh_hang_next.json")
+secs = int(open(f"{out}/sh_hang.secs").read())
+mounts = [f["mount"] for f in json.load(open(f"{out}/sh2.json"))["filesystems"]]
+check(f"sh: a df that never answers costs the run seconds, not its report ({secs} s)",
+      5 <= secs < 30 and isinstance(hang.get("hdd"), (int, float)) and isinstance(hang.get("inode_usage"), (int, float)))
+check(f"sh: and the machine's own disks are in it ({', '.join(mounts)})",
+      bool(mounts) and [f["mount"] for f in hang.get("filesystems") or []] == mounts)
+check("sh: the log says that the list is not whole", "df neodpovedel do 5 s" in open(f"{out}/sh_hang.err").read())
+check("sh: what a killed run left behind does not turn the next one away",
+      os.path.exists(f"{out}/sh_hang.left") and isinstance(after.get("hdd"), (int, float)))
 
 # I/O accounting is the kernel's, not the user's: the same answer as root.
 nonroot = json.load(open(f"{out}/sh_nonroot.json"))

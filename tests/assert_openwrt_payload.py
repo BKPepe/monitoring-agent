@@ -432,7 +432,9 @@ checks = {
     "hilink: signal, band, PLMN, operator": d["lte_rsrp"] == -85 and d["lte_band"] == "B20" and d["lte_plmn"] == "23001" and d["lte_carrier"] == "T-Mobile CZ",
     # The number and its unit are read now, not the digits of the whole text:
     # the stub's plain values come through unchanged.
-    "hilink: RSSI, PCI and cell id as the modem printed them": (d["lte_rssi"], d["lte_pci"], d["lte_cell_id"]) == (-61, 123, 1234567),
+    "hilink: RSSI and PCI as the modem printed them": (d["lte_rssi"], d["lte_pci"]) == (-61, 123),
+    # It says where the router stands, so the agent leaves it in the modem.
+    "hilink: the number of the cell is not sent": "lte_cell_id" not in d and "1234567" not in json.dumps(d),
     # r1, r2, r2b, r4, r5; r3 has no interface at all and so no modem to ask
     "hilink: registration asked every run": hilink_calls("/api/monitoring/status") == 5,
     "hilink: SIM state and operator asked once, then served from the cache": hilink_calls("/api/pin/status") == 1 and hilink_calls("/api/net/current-plmn") == 1,
@@ -440,7 +442,7 @@ checks = {
     "link roles: the WAN device is reported, the LTE rate is measured on the second run": d["wan_l3_device"] == "eth0" and d1["net_lte"] is None and isinstance(d["net_lte"], (int, float)),
     "no interfaces at all: no WAN device, no LTE rate": d3["wan_l3_device"] is None and d3["net_lte"] is None,
     "the log is trimmed on a router that has no stat applet": 0 < log_size <= 40000,
-    "version reported": d.get("version") == "0.1.15",
+    "version reported": d.get("version") == "0.1.16",
     # --- storage and SMART (CORE 2.3, 2.7; CORE e2e #22-#39, #44, #45) ---
     # CORE e2e #22
     "omnia: storage_disks has sda and no loop*, mtdblock*, zram* - and no mmcblk0; emmc is null":
@@ -1696,9 +1698,9 @@ WJNUM = ("u[0]=y u[10]=y u[123456789012345678]=y u[]=n u[007]=n u[08]=n u[1.2.3]
 checks.update({
     "number: a modem that garbles its numbers no longer voids the report - the payload is JSON the server takes (wnum1)":
         wnum1 is not None and all(v != "null" for v in wnum1.values()),
-    "number: two RSRP values, 1.2.3, 007, a hex PCI, a cell id ending in a dot and codes with a leading zero are each null (wnum1)":
-        lte(wnum1, "lte_rsrp", "lte_rsrq", "lte_sinr", "lte_pci", "lte_cell_id",
-            "lte_conn_code", "lte_service_code", "lte_sim_pin_left") == [None] * 8,
+    "number: two RSRP values, 1.2.3, 007, a hex PCI and codes with a leading zero are each null (wnum1)":
+        lte(wnum1, "lte_rsrp", "lte_rsrq", "lte_sinr", "lte_pci",
+            "lte_conn_code", "lte_service_code", "lte_sim_pin_left") == [None] * 7,
     "number: ... while RSSI's bound >=-51dBm keeps its -51, and the plain codes and the rest of the modem's answer stay (wnum1)":
         lte(wnum1, "lte_rssi", "lte_sim_status_code", "lte_sim_code", "lte_sim_state", "lte_band", "lte_plmn", "lte_carrier")
         == [-51, 1, 257, "ready", "B20", "23001", "T-Mobile CZ"],

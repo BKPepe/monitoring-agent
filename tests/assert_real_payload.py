@@ -5,7 +5,7 @@
     assert_real_payload.py selftest     the NF_STAT rules on their own samples
 
     openwrt-24.10, openwrt-master   DIR/<ver>_r{1,2}.{json,err,rc}  run_openwrt_real.sh
-    ubuntu, alpine, rocky           DIR/<distro>_{sh,py}{1,2}.*     run_linux_distros.sh
+    ubuntu, alpine, rocky           DIR/<distro>_{sh,py}{1,2,3}.*   run_linux_distros.sh
     hw                              DIR/r{1,2}.*                    hw_smoke.sh
 
 --single: hw only, one run (hw_smoke.sh --interval 0 or --coexist); the
@@ -20,6 +20,8 @@ real/stderr_allow.txt). Then r1 must be honest (no delta yet: null) and r2
 must measure the CORE set (values checked where the image fixes them, types
 where they vary). In the images, r2 must also measure every other key unless
 NULL_OK or VARIES names it, and boot.sh must have brought every service up.
+The third runs of the Linux distributions are for the "updates" block alone:
+they have the package lists the images come without.
 hw keeps the CORE set only: what a real router measures is its own. OpenWrt
 and hw: the conntrack counters follow what the target says of NF_STAT.
 
@@ -34,6 +36,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENTS = {
@@ -99,11 +102,6 @@ NULL_OK = [
     ("alpine/* rocky/*", "reboot_required", "not Debian: /var/run/reboot-required is Debian's convention"),
     ("alpine/*", "timezone", "no /etc/timezone and no /etc/localtime link"),
     ("ubuntu/sh rocky/sh", "dns_latency_ms", "no nslookup in the image"),
-    ("alpine/sh", "processes", "busybox ps has no -o %cpu, so agent.sh's `ps -eo pid=,ppid=,stat=,%cpu=,rss=,comm=` "
-     "fails silently and it sends [] - not an honest null (open finding: fix in agent.sh)"),
-    ("alpine/sh", "zombie_count", "the same failed ps call"),
-    ("alpine/sh", "top_cpu_processes", "the same failed ps call"),
-    ("alpine/sh", "top_ram_processes", "the same failed ps call"),
 ]
 # VARIES: what depends on the runner (its network, kernel, hardware, DMI) or
 # on timing, so CI and a laptop differ. Either way passes, with no stale
@@ -121,7 +119,7 @@ VARIES = [
     ("*/*", "temperature", "the runner's thermal zones"),
     ("*/*", "cloud_provider", "the runner's DMI: none on Docker Desktop, Azure on GitHub's runner"),
     ("*/py", "top_cpu_processes", "the processes that used CPU in agent.py's short sample"),
-    ("ubuntu/sh rocky/sh", "top_cpu_processes", "the processes that used CPU between agent.sh's two runs: an idle container may have none"),
+    ("*/sh", "top_cpu_processes", "the processes that used CPU between agent.sh's two runs: an idle container may have none"),
     ("alpine/sh */py", "dns_latency_ms", "the runner's resolver"),
 ]
 
@@ -466,6 +464,39 @@ def first_run_honest(c, tag, payload, keys):
             all(v is None for v in got.values()))
 
 
+def is_count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def check_updates(c, profile, payloads):
+    """The "updates" block of PAYLOADS {"sh2": payload, ...}. The images come
+    without package lists: 0 there would call a system up to date that nobody
+    asked. With them it is an answer, and the same one from both agents."""
+    manager = {"ubuntu": "apt", "rocky": "dnf", "alpine": "apk"}[profile]
+    unknown = {"manager": manager, "pending": None, "security": None, "listed_at": None, "auto": None}
+    for run in ("sh2", "py2"):
+        if payloads.get(run) is not None:
+            got = payloads[run].get("updates")
+            c.check("%s_%s: without package lists nothing is known of the updates (got %s)"
+                    % (profile, run, json.dumps(got)), got == unknown)
+    for run in ("sh3", "py3"):
+        if payloads.get(run) is None:
+            continue
+        got = payloads[run].get("updates")
+        b = got if isinstance(got, dict) else {}
+        c.check("%s_%s: with package lists the updates are counted (got %s)" % (profile, run, json.dumps(got)),
+                b.get("manager") == manager and is_count(b.get("pending"))
+                # apk has no word on security fixes, nor a tool that installs by itself.
+                and (b.get("security") is None if manager == "apk" else is_count(b.get("security"))
+                     and b["security"] <= b["pending"])
+                and b.get("auto") is (None if manager == "apk" else False))
+        c.check("%s_%s: the lists are from a moment ago" % (profile, run),
+                is_count(b.get("listed_at")) and abs(time.time() - b["listed_at"]) < 1800)
+    if payloads.get("sh3") is not None and payloads.get("py3") is not None:
+        c.check("%s: agent.sh and agent.py say the same of the updates" % profile,
+                payloads["sh3"].get("updates") == payloads["py3"].get("updates"))
+
+
 # --- selftest ----------------------------------------------------------------
 
 def selftest():
@@ -588,12 +619,16 @@ def main(argv):
             if payloads.get("r2") is not None:
                 c.check("%sr2: collect_errors is [] - every bounded call answered" % prefix, payloads["r2"].get("collect_errors") == [])
     elif profile in ("ubuntu", "alpine", "rocky"):
+        payloads = {}
         for kind, agent_type in (("sh", "bash"), ("py", "python")):
             version = agent_version(AGENTS[agent_type])
             p1 = check_run(c, "%s_%s1" % (profile, kind), os.path.join(out, "%s_%s1" % (profile, kind)),
                            agent_type, version, allow)
             p2 = check_run(c, "%s_%s2" % (profile, kind), os.path.join(out, "%s_%s2" % (profile, kind)),
                            agent_type, version, allow)
+            payloads[kind + "2"] = p2
+            payloads[kind + "3"] = check_run(c, "%s_%s3" % (profile, kind), os.path.join(out, "%s_%s3" % (profile, kind)),
+                                             agent_type, version, allow)
             if p1 is not None:
                 first_run_honest(c, "%s_%s1" % (profile, kind), p1, LINUX_DELTA)
             if p2 is not None:
@@ -601,6 +636,11 @@ def main(argv):
                 core = linux_core(kind)
                 check_core(c, "%s_%s2" % (profile, kind), p2, core, {e[1] for e in entries(NULL_OK, scope)})
                 check_measured(c, "%s_%s2" % (profile, kind), p2, scope, core)
+            offered = [p.get("restart_services", "<missing>") for p in (p1, p2) if p is not None]
+            c.check("%s_%s: only what the server's own settings list is offered for a restart (got %s)"
+                    % (profile, kind, json.dumps(offered)),
+                    offered == [None, [{"name": "teamspeak", "state": "active"}, {"name": "nginx", "state": "missing"}]])
+        check_updates(c, profile, payloads)
     else:
         print("unknown profile %r" % profile, file=sys.stderr)
         return 2

@@ -27,5 +27,173 @@ load bk_net_stats
 check "net: tunnels, loopback and containers stay out of the traffic" \
     "$(bk_net_stats "$(dirname "$0")/fixtures/net_dev_tunnels")" "3000000,10"
 
+# What the dashboard may restart: the names of RESTART_SERVICES, each once, as
+# test_agent_py.py wants them from agent.py. What is left out is not a service.
+for fn in bk_valid_service_name bk_service_unit_ok bk_restart_names; do load "$fn"; done
+log_debug() { :; }
+names() { # ENABLED ALLOWED LIST
+    # shellcheck disable=SC2034 # bk_restart_names reads them
+    REMOTE_ACTIONS_ENABLED=$1 ALLOWED_ACTIONS=$2 RESTART_SERVICES=$3
+    bk_restart_names
+    echo "${restart_names[*]-}"
+}
+check "restart: the names of the list" \
+    "$(names 1 restart_service "teamspeak, nginx,,nginx;teamspeak nginx  my@1.service poweroff.target ../x *")" "teamspeak nginx my@1.service"
+check "restart: ten at most" "$(names 1 "reboot_server, restart_service" "s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11")" "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9"
+check "restart: nothing without a list, the action or the consent" \
+    "$(names 1 restart_service "")$(names 1 reboot_server nginx)$(names 1 "" nginx)$(names 0 restart_service nginx)" ""
+
+# What waits to be updated: the same made-up servers, and the same answers, as
+# test_agent_py.py wants from agent.py. A fresh directory for each, its bin/
+# first in PATH.
+updates="$(dirname "$0")/fixtures/updates"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for fn in bk_exists bk_newest bk_apt_count bk_apt_auto bk_updates_apt bk_dnf_count bk_dnf_auto bk_updates_dnf \
+    bk_updates_apk bk_updates bk_updates_due bk_updates_json; do load "$fn"; done
+n=0
+while IFS='|' read -r label tokens want; do
+    case "$label" in ''|'#'*) continue ;; esac
+    n=$((n + 1))
+    # shellcheck disable=SC2086 # the tokens are words
+    sh "$updates/host.sh" "$tmp/$n" $tokens || { echo "FAIL $label: host.sh"; fails=$((fails + 1)); continue; }
+    check "$label" "$(PATH="$tmp/$n/bin:$PATH"; bk_updates "$tmp/$n/root")" "$(echo "$want" | xargs)"
+    [ ! -e "$tmp/$n/violations" ] || check "$label: asks for an answer, no more" "$(sort -u "$tmp/$n/violations")" ""
+done < "$updates/cases.txt"
+check "updates: every made-up server was tried" "$([ "$n" -gt 40 ] && echo yes)" "yes"
+
+# The processes without a ps that knows the columns (busybox): the same six,
+# straight from a made-up /proc whose pages have 16 KiB. 24 is gone before it
+# is read and 25 holds nonsense.
+load bk_ps_from_proc
+fake_stat() { # PID NAME STATE PPID RSS-IN-PAGES
+    mkdir -p "$tmp/proc/$1"
+    printf '%s (%s) %s %s 1 1 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 900 1000 %s 18446744073709551615 1 1\n' "$@" > "$tmp/proc/$1/stat"
+}
+fake_stat 1 init S 0 256
+fake_stat 20 "tmux: server" S 1 10
+fake_stat 21 "x) S 9" R 1 1
+fake_stat 22 "$(printf 'a\001"b\\c')" S 20 0
+fake_stat 23 nginx Z 1 0
+mkdir -p "$tmp/proc/24" "$tmp/proc/25" "$tmp/proc/net" && echo nonsense > "$tmp/proc/25/stat"
+check "proc: the columns of ps" "$(getconf() { echo 16384; }; bk_ps_from_proc "$tmp/proc")" "$(printf '%s\n' \
+    '1 0 S - 4096 init' '20 1 S - 160 tmux: server' '21 1 R - 16 x) S 9' '22 20 S - 0 a?"b\c' '23 1 Z - 0 nginx <defunct>')"
+check "proc: pages of 4 KiB when getconf is not there" \
+    "$(getconf() { return 127; }; bk_ps_from_proc "$tmp/proc" | head -n 1)" "1 0 S - 1024 init"
+check "proc: nothing to read gives nothing" "$(bk_ps_from_proc "$tmp/none")" ""
+
+# What the report says of them, by the shipped lines between ps and the rest.
+listing=$(sed -n -e '/^bk_ps_raw=/p' -e '/^\[ -n "$bk_ps_raw" \] ||/p' -e '/^process_list=""$/,/^fi$/p' "$src")
+processes() ( # WHAT-PS-SAYS WHAT-THE-KERNEL-SAYS
+    said=$1 kernel=$2
+    ps() { printf '%s' "$said"; }
+    bk_ps_from_proc() { [ "$1" = /proc ] && printf '%s' "$kernel"; }
+    eval "$listing"
+    # shellcheck disable=SC2154 # the lines above set them
+    echo "$processes_json $zombie_count_json"
+)
+check "processes: the names ps gave" "$(processes "1 0 Ss 0.0 100 init
+7 1 Z 0.0 0 nginx <defunct>" "1 0 S - 100 wrong")" '["init", "nginx <defunct>"] 1'
+check "processes: from the kernel when ps knows no such columns" "$(processes "" "1 0 S - 100 init")" '["init"] 0'
+check "processes: null when nobody listed them, never an empty list" "$(processes "" "")" "null null"
+check "processes: and that is what goes out" "$(grep -c '^  "processes": $processes_json,$' "$src")" "1"
+
+# The ports the same way, by the shipped lines and a made-up /proc/net.
+mkdir -p "$tmp/net"
+listing=$(sed -n '/^ports_json=""$/,/^fi$/p' "$src" | sed "s#/proc/net/#$tmp/net/#g")
+ports() ( eval "$listing"; echo "$ports_list_json" )
+check "ports: null where the kernel's list cannot be read" "$(ports)" "null"
+echo "  sl  local_address rem_address   st" > "$tmp/net/tcp"
+check "ports: nothing listens" "$(ports)" "[]"
+printf '   0: 00000000:01BB 00000000:0000 0A\n   1: 0100007F:0016 0200007F:9C40 01\n' >> "$tmp/net/tcp"
+printf '  sl\n   0: 00000000:0035 00000000:0000 07\n' > "$tmp/net/udp"
+check "ports: the listening ones, UDP too on a host without IPv6" "$(ports)" "[53, 443]"
+check "ports: and that is what goes out" "$(grep -c '^  "ports": $ports_list_json,$' "$src")" "1"
+
+# No tool that asks somebody else is asked without a limit.
+check "ask: df, tailscale, zerotier and NUT have one" \
+    "$(grep -E '\$\((df|tailscale|zerotier-cli|upsc) ' "$src")$(grep -cE '\$\(bk_ask 5 (df|tailscale|zerotier-cli|upsc) ' "$src")" "10"
+
+# A tool that never answers: the limit, what it said until then, and the lock
+# closed inside $( ) only.
+load bk_ask
+began=$SECONDS
+said=$(bk_ask 1 sh -c 'echo first; exec sleep 20'); rc=$?
+check "ask: the limit holds and what was said stays" "$said $([ $((SECONDS - began)) -lt 5 ] && echo soon)" "first soon"
+check "ask: the code of an ended command is one the disks look for" "$(case $rc in 124|143) echo yes ;; esac)" "yes"
+check "ask: an answer and a failure pass through" "$(bk_ask 5 echo hello) $(bk_ask 5 sh -c 'exit 7'; echo $?)" "hello 7"
+check "ask: works without the timeout command" "$(command() { return 1; }; bk_ask 5 echo hello)" "hello"
+check "ask: a timeout that starts nothing costs the limit, not the answer" \
+    "$(timeout() { return 127; }; bk_ask 5 echo hello) $(bk_ask 5 /no/such/tool; echo $?)" "hello 127"
+exec 9> "$tmp/lock"
+bk_ask 5 true
+# /dev/fd/9 is there as long as the descriptor is open.
+check "ask: inside \$( ) the lock is closed, outside it stays" \
+    "$(bk_ask 5 sh -c '[ -e /dev/fd/9 ] && echo open || echo closed') $([ -e /dev/fd/9 ] && echo open || echo closed)" "closed open"
+exec 9>&-
+
+# The list of disks, by the shipped lines. What df says, and with what code,
+# is by its options: PT, PTl and P.
+disks=$(sed -n '/^filesystems_json=/,/^\[ -z "$filesystems_json" \]/p' "$src")
+row() { printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n'; printf '/dev/%s ext4 1000 400 600 40%% %s\n' "$@"; }
+filesystems() ( # PT-CODE PT-SAYS PTl-CODE PTl-SAYS P-CODE P-SAYS
+    codes=("$1" "$3" "$5") says=("$2" "$4" "$6")
+    log_message() { echo "log" >> "$tmp/df.log"; }
+    bk_ask() { # 5 df OPTIONS
+        case "$3" in -PT) n=0 ;; -PTl) n=1 ;; -P) n=2 ;; esac
+        echo "$1 $3" >> "$tmp/df.log"
+        printf '%s' "${says[n]}"
+        return "${codes[n]}"
+    }
+    rm -f "$tmp/df.log"
+    eval "$disks"
+    # shellcheck disable=SC2154 # the lines above set it
+    echo "$(echo "$filesystems_json" | grep -o '"mount":"[^"]*"\|"fstype":"[^"]*"' | cut -d'"' -f4 | xargs) | $(xargs < "$tmp/df.log")"
+)
+both=$(row a / b /srv) one=$(row a /) bare=$(printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/a 1000 400 600 40%% /\n')
+check "disks: one question when all of them answer" "$(filesystems 0 "$both" 0 wrong 0 wrong)" "/ ext4 /srv ext4 | 5 -PT"
+check "disks: a mount that does not answer leaves the local ones" "$(filesystems 124 "" 0 "$both" 0 wrong)" "/ ext4 /srv ext4 | 5 -PT log 5 -PTl"
+check "disks: busybox has no -l, so what it said until then" "$(filesystems 143 "$one" 1 "" 0 wrong)" "/ ext4 | 5 -PT log 5 -PTl"
+check "disks: nobody answers and nobody is asked a third time" "$(filesystems 124 "" 124 "" 0 wrong)" " | 5 -PT log 5 -PTl"
+check "disks: a df without -T is asked without it" "$(filesystems 1 "" 0 wrong 0 "$bare")" "/ | 5 -PT 5 -P"
+
+# When it asks again. $h/root is a Debian whose files are all of a week ago.
+h="$tmp/due"; now=$(date +%s)
+sh "$updates/host.sh" "$h" debian lists
+mkdir -p "$h/root/etc/apt/apt.conf.d"
+due() { # HOURS SECONDS-AGO [FILE CHANGED-SECONDS-AGO]: yes or no
+    find "$h/root" -exec touch -h -d "@$((now - 604800))" {} +
+    [ -z "${3:-}" ] || touch -d "@$((now - $4))" "$h/root/$3"
+    echo "$((now - $2)) apt 4 3 1700000000 true" > "$h/cache"
+    touch -d "@$((now - $2))" "$h/cache"
+    if bk_updates_due "$h/cache" "$now" "$1" "$h/root"; then echo yes; else echo no; fi
+}
+check "due: not within the day" "$(due 24 86399)" "no"
+check "due: after a day" "$(due 24 86400)" "yes"
+check "due: after the hours of the setting" "$(due 2 7199) $(due 2 7200) $(due 08 28799)" "no yes no"
+check "due: a setting that is no number is a day" "$(due 12h 80000) $(due "" 86400)" "no yes"
+check "due: zero hours is one, not every run" "$(due 0 3599) $(due 0 3600)" "no yes"
+check "due: an answer from the future" "$(due 24 -60)" "yes"
+check "due: packages changed since" "$(due 24 3600 var/lib/dpkg/status 60)" "yes"
+check "due: packages changed before the last answer" "$(due 24 3600 var/lib/dpkg/status 7200)" "no"
+check "due: an upgrade in progress waits for ten minutes" \
+    "$(due 24 599 var/lib/dpkg/status 1) $(due 24 600 var/lib/dpkg/status 1)" "no yes"
+check "due: new lists, new settings" "$(due 24 3600 var/lib/apt/lists 60) $(due 24 3600 etc/apt/apt.conf.d 60)" "yes yes"
+rm "$h/cache"
+check "due: never asked" "$(bk_updates_due "$h/cache" "$now" 24 "$h/root" && echo yes)" "yes"
+for left in "" "apt 4 3" '{"updates": 1}' "-5 apt"; do
+    printf '%s\n' "$left" > "$h/cache"
+    check "due: a cache that says '$left'" "$(bk_updates_due "$h/cache" "$now" 24 "$h/root" && echo yes)" "yes"
+done
+
+none='"pending": null, "security": null, "listed_at": null, "auto": null}'
+check "json: an answer" "$(bk_updates_json "1790000000 apt 4 0 1700000000 false")" \
+    '{"manager": "apt", "pending": 4, "security": 0, "listed_at": 1700000000, "auto": false}'
+check "json: nothing is known" "$(bk_updates_json "1790000000 dnf - - - -")" "{\"manager\": \"dnf\", $none"
+check "json: no block" "$(bk_updates_json "")$(bk_updates_json "1790000000 ")$(bk_updates_json "1 zypper 1 1 1 true")" "nullnullnull"
+check "json: whatever a cache holds, no value breaks the payload" \
+    "$(bk_updates_json '1 apt 007 1e5 -3 "yes')$(bk_updates_json '1 apt 4", "x 1.5 99999999999999999999')$(bk_updates_json '{"manager": "apt"}')" \
+    "{\"manager\": \"apt\", $none{\"manager\": \"apt\", ${none}null"
+
 [ "$fails" -eq 0 ] && echo "agent.sh units: all passed" || echo "agent.sh units: $fails failed"
 exit "$fails"

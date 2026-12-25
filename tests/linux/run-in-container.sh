@@ -21,8 +21,15 @@ yes > /dev/null & yp=$!
 bash agent.sh --dry-run > /work/out/sh1.json 2>/work/out/sh1.err
 python3 agent.py --dry-run > /work/out/py1.json 2>/work/out/py1.err
 sleep 3
+# In the second runs the server's settings allow the restart of two services,
+# and it has one of them.
+printf '#!/bin/sh\n[ "$1" = status ]\n' > /etc/init.d/teamspeak
+chmod +x /etc/init.d/teamspeak
+export STATUS_REMOTE_ACTIONS_ENABLED=1 STATUS_RESTART_SERVICES="teamspeak, nginx"
 bash agent.sh --dry-run > /work/out/sh2.json 2>/work/out/sh2.err
 python3 agent.py --dry-run > /work/out/py2.json 2>/work/out/py2.err
+unset STATUS_REMOTE_ACTIONS_ENABLED STATUS_RESTART_SERVICES
+rm /etc/init.d/teamspeak
 kill "$yp"
 
 # The same query once more with python3 made unusable, so the nc fallback is
@@ -74,6 +81,22 @@ printf '#!/bin/sh\ncase "$1" in -l) echo myups ;; *) printf "battery.charge: 99.
 chmod +x /ups/bin/upsc
 PATH="/ups/bin:$PATH" bash agent.sh --dry-run > /work/out/sh_ups.json 2>/work/out/sh_ups.err
 PATH="/ups/bin:$PATH" python3 agent.py --dry-run > /work/out/py_ups.json 2>/work/out/py_ups.err
+
+# A network disk whose server is gone: df never answers for the whole list,
+# only for a path or the local disks. The run ends in time and with them.
+mkdir -p /hang/bin
+printf '#!/bin/sh\ncase "$*" in *l|*/) exec %s "$@" ;; esac\nexec sleep 300\n' "$(command -v df)" > /hang/bin/df
+chmod +x /hang/bin/df
+SECONDS=0
+PATH="/hang/bin:$PATH" timeout 60 bash agent.sh --dry-run > /work/out/sh_hang.json 2>/work/out/sh_hang.err || true
+echo "$SECONDS" > /work/out/sh_hang.secs
+# Killed while df hangs. What is left of that run must not hold the lock, so
+# the next one starts at once.
+PATH="/hang/bin:$PATH" bash agent.sh --dry-run > /dev/null 2>&1 & first=$!
+for _ in $(seq 1 100); do pgrep -f 'sleep 300' > /dev/null && break; sleep 0.1; done
+kill -9 "$first" 2>/dev/null; wait "$first" 2>/dev/null || true
+pgrep -f 'sleep 300' > /dev/null && echo yes > /work/out/sh_hang.left
+bash agent.sh --dry-run > /work/out/sh_hang_next.json 2>/work/out/sh_hang_next.err
 
 # A run as an ordinary user: /proc/1/io is root's alone, and the agent read
 # "the kernel cannot account I/O" from not being able to open it.

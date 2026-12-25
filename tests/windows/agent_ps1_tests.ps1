@@ -153,9 +153,9 @@ function New-Sandbox {
 }
 
 function Invoke-Agent {
-    param([string]$Sb, [string[]]$AgentArgs = @(), [hashtable]$ExtraEnv = @{})
+    param([string]$Sb, [string[]]$AgentArgs = @(), [hashtable]$ExtraEnv = @{}, [string]$Script = "agent.ps1")
     $psi = [System.Diagnostics.ProcessStartInfo]::new("pwsh")
-    foreach ($a in @("-NoProfile", "-NonInteractive", "-File", (Join-Path $Sb "agent.ps1")) + $AgentArgs) { $psi.ArgumentList.Add($a) }
+    foreach ($a in @("-NoProfile", "-NonInteractive", "-File", (Join-Path $Sb $Script)) + $AgentArgs) { $psi.ArgumentList.Add($a) }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
@@ -268,7 +268,14 @@ Check "dry run: exit 0 and JSON" ($r.Code -eq 0 -and $null -ne $j) "exit $($r.Co
 if ($j) {
     Check "dry run: agent_type powershell, version $SrcVersion" ($j.agent_type -eq "powershell" -and $j.version -eq $SrcVersion)
     Check "dry run: payload keys unchanged" ((($j.PSObject.Properties.Name | Sort-Object) -join ",") -eq $expectedKeys)
+    Check "dry run: the running processes are a list of names" ($j.processes -is [array] -and $j.processes -contains "pwsh")
 }
+
+# The server takes a list without names for "not read". It used to take [null]
+# and [] for "none of the watched processes runs".
+Set-Content (Join-Path $sb "noprocess.ps1") 'function Get-Process { }; & (Join-Path $PSScriptRoot "agent.ps1") -DryRun'
+$r = Invoke-Agent $sb -Script "noprocess.ps1"
+Check "dry run: processes nobody listed are null" ($r.Code -eq 0 -and $r.Out -match '"processes":\s*null\s*[,}]') "exit $($r.Code)"
 
 Reset-MockLogs
 $sb = New-Sandbox "selfcheck"

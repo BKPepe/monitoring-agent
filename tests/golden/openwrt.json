@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "openwrt",
-  "version": "0.1.14",
+  "version": "0.1.16",
   "heavy_op_interval_hours": 24,
   "os": "TurrisOS 7.2.3",
   "cpu": 52.4,
@@ -913,7 +913,6 @@
   "lte_ipv4": "192.0.2.4",
   "lte_rssi": -61,
   "lte_pci": 123,
-  "lte_cell_id": 1234567,
   "lte_bandwidth": "20MHz",
   "lte_plmn": "23001",
   "lte_rsrp": -85,
