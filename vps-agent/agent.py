@@ -48,6 +48,7 @@ HEAVY_OP_INTERVAL_HOURS = 24  # Interval pro náročné operace v hodinách (vý
 REMOTE_ACTIONS_ENABLED = False  # Opt-in: povolení HMAC-podepsaných vzdálených akcí ze serveru
 ALLOWED_ACTIONS = "restart_service,reboot_server"  # Whitelist povolených akcí (čárkou oddělené)
 RESTART_SERVICES = ""  # The services restart_service may restart, comma-separated. Empty = none
+IGNORE_UNITS = ""  # Failed systemd units not to report, comma-separated
 # ===========================
 
 # Načtení z Environment proměnných
@@ -63,6 +64,8 @@ if os.environ.get("STATUS_ALLOWED_ACTIONS"):
     ALLOWED_ACTIONS = os.environ.get("STATUS_ALLOWED_ACTIONS")
 if os.environ.get("STATUS_RESTART_SERVICES"):
     RESTART_SERVICES = os.environ.get("STATUS_RESTART_SERVICES")
+if os.environ.get("STATUS_IGNORE_UNITS"):
+    IGNORE_UNITS = os.environ.get("STATUS_IGNORE_UNITS")
 if os.environ.get("STATUS_HEAVY_OP_INTERVAL_HOURS"):
     try:
         HEAVY_OP_INTERVAL_HOURS = int(os.environ.get("STATUS_HEAVY_OP_INTERVAL_HOURS"))
@@ -98,6 +101,8 @@ if os.path.exists(cfg_path):
                         ALLOWED_ACTIONS = v
                     elif k == "RESTART_SERVICES":
                         RESTART_SERVICES = v
+                    elif k == "IGNORE_UNITS":
+                        IGNORE_UNITS = v
                     elif k == 'HEAVY_OP_INTERVAL_HOURS':
                         try:
                             HEAVY_OP_INTERVAL_HOURS = int(v)
@@ -106,7 +111,7 @@ if os.path.exists(cfg_path):
     except Exception:
         pass
 
-AGENT_VERSION = "0.1.5"
+AGENT_VERSION = "0.1.6"
 
 # --selfcheck: the updater runs a freshly downloaded copy this way before it
 # replaces the running agent (see self_update). It is the whole collection of
@@ -442,10 +447,12 @@ def get_dns_latency_ms():
 
 
 def get_openvpn_tunnels():
+    """How many OpenVPN processes run, None without OpenVPN: there is nothing
+    to count then, and that is not a zero."""
     try:
         out = subprocess.run(['pidof', 'openvpn'], capture_output=True, text=True, timeout=5)
-        pids = out.stdout.split()
-        return len(pids)
+        running = len(out.stdout.split())
+        return running if running or shutil.which('openvpn') else None
     except Exception:
         return None
 
@@ -530,6 +537,61 @@ def get_hdd_usage():
         return round((used / total) * 100, 1)
     except Exception:
         return None
+
+MOUNTINFO = '/proc/self/mountinfo'
+# No storage, or not this machine's. A server of a network disk that is gone
+# would hold statvfs(), and with it the agent, for good.
+_NO_DISK = re.compile(r'^(tmpfs|devtmpfs|ramfs|overlay|overlayfs|squashfs|proc|sysfs|cgroup2?|debugfs|tracefs|securityfs|configfs|pstore'
+                      r'|bpf|mqueue|hugetlbfs|devpts|nsfs|autofs|binfmt_misc|efivarfs|fusectl|rpc_pipefs|selinuxfs'
+                      r'|nfs\d?|cifs|smb3|smbfs|9p|ceph|glusterfs|afs|virtiofs|fuse(\..*)?)$')
+
+
+def get_filesystems():
+    """Every local disk with a filesystem and how full it is, in the shape of
+    agent.sh. None when the mounts cannot be read. In Docker the disks are
+    those the container sees under /host."""
+    in_docker = DOCKER_MODE and os.path.isdir(HOST_ROOT)
+    if DOCKER_MODE and not in_docker:
+        return None
+    try:
+        with open(MOUNTINFO, 'r', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    disks = {}
+    for line in lines:
+        head, _, tail = line.partition(' - ')
+        mounted, disk = head.split(' '), tail.split(' ')
+        if len(mounted) < 6 or len(disk) < 3 or _NO_DISK.match(disk[0]):
+            continue
+        path = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), mounted[4])
+        name = path
+        if in_docker:
+            if path != HOST_ROOT and not path.startswith(HOST_ROOT + '/'):
+                continue
+            name = path[len(HOST_ROOT):] or '/'
+        if re.match(r'/(proc|sys|dev|snap|var/lib/docker)(/|$)', name):
+            continue
+        # The container mounts the host read-only, so there only the disk's own mode counts.
+        # After a fault of ext4 a newer kernel says rw and adds emergency_ro.
+        modes = disk[2].split(',') + ([] if in_docker else mounted[5].split(','))
+        # One disk mounted in more places is one disk, named by the shortest path as df does.
+        known = disks.get(mounted[2])
+        if known is None or len(name) < len(known[0]):
+            disks[mounted[2]] = (name, path, disk[1], disk[0], 'ro' in modes or 'emergency_ro' in modes)
+    out = []
+    for name, path, device, fstype, read_only in sorted(disks.values()):
+        try:
+            st = os.statvfs(path)
+        except OSError:
+            continue
+        used, avail = (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize
+        if st.f_blocks == 0 or used + avail == 0:
+            continue
+        out.append({'mount': name, 'device': device, 'fstype': fstype, 'total_kb': st.f_blocks * st.f_frsize // 1024,
+                    'used_kb': used // 1024, 'avail_kb': avail // 1024, 'used_pct': -(-used * 100 // (used + avail)), 'ro': read_only})
+    return out
+
 
 def get_inode_usage():
     """Vypočítá zaplnění inodů kořenového disku v % - stejný statvfs() jako get_hdd_usage(), jen jiná pole."""
@@ -811,7 +873,8 @@ def get_process_snapshot(limit=5):
     TOP CPU procesy a TOP RAM procesy. CPU ranking je reálný "právě teď" stav (ne
     průměr od startu procesu) - stejná dvouvzorková delta technika jako u
     get_ts3_process_info(), jen zobecněná na všechny PID najednou.
-    Vrací (zombie_count, top_cpu[{name,cpu}], top_ram[{name,ram_mb}]).
+    Vrací (zombie_count, top_cpu, top_ram), obojí [{name,cpu,ram_mb}]. None je
+    to, co nikdo nezměřil: první běh nemá CPU s čím porovnat.
     """
     def read_all_stats():
         stats = {}
@@ -820,7 +883,7 @@ def get_process_snapshot(limit=5):
                 if not entry.isdigit():
                     continue
                 try:
-                    with open(f'/proc/{entry}/stat', 'r') as f:
+                    with open(f'/proc/{entry}/stat', 'r', errors='replace') as f:
                         raw = f.read()
                     after_comm = raw[raw.rfind(')') + 2:]
                     fields = after_comm.split()
@@ -875,7 +938,7 @@ def get_process_snapshot(limit=5):
     rss_kb = {}
     for pid in stats2:
         try:
-            with open(f'/proc/{pid}/status', 'r') as f:
+            with open(f'/proc/{pid}/status', 'r', errors='replace') as f:
                 for line in f:
                     if line.startswith('Name:'):
                         names[pid] = line.split(None, 1)[1].strip()
@@ -887,7 +950,7 @@ def get_process_snapshot(limit=5):
     def ram_mb(pid):
         return round(rss_kb[pid] / 1024, 1) if pid in rss_kb else None
 
-    cpu_deltas = []
+    cpu_of = None
     # Elapsed time on the MONOTONIC clock: a wall-clock step backwards (NTP
     # correction, a VM restored from a snapshot) made the interval tiny and the
     # ranking reported fabricated 1000 %+ values. Without a monotonic stamp
@@ -902,24 +965,24 @@ def get_process_snapshot(limit=5):
         # A share of the whole machine, as the system CPU and the other
         # agents count it: per core, a process busy on one of eight read 100 %.
         ncpu = os.cpu_count() or 1
+        cpu_of = {}
         for pid, (state, ticks2) in stats2.items():
             # The agent itself never belongs in its own ranking.
             if pid == self_pid or pid not in prev_state or state == 'Z':
                 continue
-            ticks1 = prev_state[pid][1]
-            delta_ticks = ticks2 - ticks1
-            if delta_ticks <= 0:
-                continue
-            cpu_pct = round(((delta_ticks / clk_tck) / elapsed / ncpu) * 100, 1)
-            cpu_deltas.append({'name': names.get(pid, f'pid-{pid}'), 'cpu': cpu_pct, 'ram_mb': ram_mb(pid)})
+            delta_ticks = ticks2 - prev_state[pid][1]
+            if delta_ticks >= 0:
+                cpu_of[pid] = round(((delta_ticks / clk_tck) / elapsed / ncpu) * 100, 1)
 
-    cpu_deltas.sort(key=lambda x: x['cpu'], reverse=True)
-    top_cpu = cpu_deltas[:limit]
+    def entry(pid):
+        return {'name': names.get(pid, f'pid-{pid}'), 'cpu': (cpu_of or {}).get(pid), 'ram_mb': ram_mb(pid)}
 
-    ram_list = [{'name': names.get(pid, f'pid-{pid}'), 'ram_mb': round(kb / 1024, 1)}
-                for pid, kb in rss_kb.items() if kb and pid != self_pid]
-    ram_list.sort(key=lambda x: x['ram_mb'], reverse=True)
-    top_ram = ram_list[:limit]
+    top_cpu = None
+    if cpu_of is not None:
+        busy = [pid for pid in cpu_of if cpu_of[pid] > 0]
+        top_cpu = [entry(pid) for pid in sorted(busy, key=cpu_of.get, reverse=True)[:limit]]
+    big = [pid for pid in rss_kb if rss_kb[pid] and pid != self_pid]
+    top_ram = [entry(pid) for pid in sorted(big, key=rss_kb.get, reverse=True)[:limit]] or None
 
     return zombie_count, top_cpu, top_ram
 
@@ -1344,16 +1407,19 @@ def get_running_processes():
 
     The agent is a process itself, so an empty list would only say that the
     reading failed, and the server took it for "none of the watched processes
-    runs"."""
+    runs". One that has ended and waits for its parent is marked the way ps
+    marks it: it does not run."""
     processes = set()
     try:
         for pid in os.listdir('/proc'):
             if pid.isdigit():
                 try:
-                    with open(os.path.join('/proc', pid, 'comm'), 'r') as f:
-                        comm = f.read().strip()
-                        if comm:
-                            processes.add(comm)
+                    # "pid (name) state ...", and the name may hold brackets.
+                    with open(os.path.join('/proc', pid, 'stat'), 'r', errors='replace') as f:
+                        head, _, rest = f.read().rpartition(')')
+                    name = head.partition('(')[2].strip()
+                    if name:
+                        processes.add(name + ' <defunct>' if rest.split()[:1] == ['Z'] else name)
                 except (IOError, OSError):
                     continue
     except Exception:
@@ -1372,7 +1438,8 @@ def get_ts3_process_info():
             if not entry.isdigit():
                 continue
             try:
-                with open(f'/proc/{entry}/comm', 'r') as f:
+                # A name in another encoding must not end the search.
+                with open(f'/proc/{entry}/comm', 'r', errors='replace') as f:
                     if f.read().strip() == 'ts3server':
                         pid = entry
                         break
@@ -1963,6 +2030,48 @@ def get_restart_services():
             for name in restart_names()] or None
 
 
+def get_failed_units():
+    """What systemd lists as failed, twenty names at most and how many there
+    are. None without systemd, in Docker and when it does not answer: an empty
+    list would say that nothing failed. IGNORE_UNITS is this server's own word
+    on what is not worth a report, a name without a suffix is a service."""
+    if DOCKER_MODE or not os.path.isdir(SYSTEMD_DIR):
+        return None
+    rc, out = _ask(['systemctl', 'list-units', '--state=failed', '--no-legend', '--plain', '--no-pager'], 5)
+    if rc != 0:
+        return None
+    skip = {n for name in re.split(r'[,\s]+', IGNORE_UNITS) if name for n in (name, name + '.service')}
+    units = []
+    for line in out.splitlines():
+        # Older systemd puts a dot in front of the name even with --plain.
+        unit = next((word for word in line.split()[:2] if '.' in word), '')
+        if re.fullmatch(r'[A-Za-z0-9:_.@\\-]+', unit) and unit not in skip:
+            units.append(unit)
+    return {'total': len(units), 'units': units[:20]}
+
+
+RUN_STATE_FILE = os.path.join(STATE_DIR, 'vps_agent_run.json' + _STATE_SUFFIX)
+
+
+def get_prev_cpu_ms():
+    """CPU time the run before cost with all it started, None when unknown.
+    This run leaves its own for the next one."""
+    prev = None
+    try:
+        with open(RUN_STATE_FILE, 'r') as f:
+            saved = json.load(f)
+        if saved.get('boot_id') == _boot_id() and type(saved.get('cpu_ms')) is int:
+            prev = saved['cpu_ms']
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        used = os.times()
+        _atomic_write_json(RUN_STATE_FILE, {'boot_id': _boot_id(), 'cpu_ms': int(sum(used[:4]) * 1000)})
+    except OSError:
+        pass
+    return prev
+
+
 def restart_service(name):
     """(status, message) of a restart. An exit code of 0 is half an answer: a
     service can start and end at once. The limit is there because the run lock
@@ -2280,7 +2389,7 @@ def main():
             print("\nKonfigurace:")
             print("  Čte nastavení ze souboru agent.cfg nebo proměnných prostředí:")
             print("  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS,")
-            print("  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES")
+            print("  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES, STATUS_IGNORE_UNITS")
             sys.exit(0)
         elif arg in ('--version', '-V'):
             print(f"Python VPS Status Agent v{AGENT_VERSION}")
@@ -2330,6 +2439,7 @@ def main():
     # reaches it. A dry run is not a report run.
     probation = None if DRY_RUN else _probation_check()
     log_debug("Získávám systémové statistiky...")
+    began = time.monotonic()
     cpu, cpu_steal, iowait = get_cpu_usage()
     ram = get_ram_usage()
     swap = get_swap_usage()
@@ -2369,6 +2479,7 @@ def main():
         "ram": ram,
         "swap": swap,
         "hdd": hdd,
+        "filesystems": get_filesystems(),
         "inode_usage": inode_usage,
         "load1": load1,
         "load5": load5,
@@ -2394,6 +2505,7 @@ def main():
         "reboot_required": identity['reboot_required'],
         "updates": get_updates(),
         "restart_services": get_restart_services(),
+        "failed_units": get_failed_units(),
         "cloud_provider": identity['cloud_provider'],
         "virtualization": identity['virtualization'],
         "ram_total_mb": ram_total_mb,
@@ -2415,6 +2527,10 @@ def main():
         "usb_devices": get_usb_devices(),
         "discovered_services": discovered_services
     }
+    # The agent about itself, last: how long this run took, what the one before cost and what time it is here.
+    payload["agent_run_ms"] = int((time.monotonic() - began) * 1000)
+    payload["agent_prev_cpu_ms"] = get_prev_cpu_ms()
+    payload["agent_time"] = int(time.time())
 
     if SELFCHECK:
         # One line for the updater: the payload goes through the same
@@ -2489,4 +2605,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-# bk-agent-end 0.1.5
+# bk-agent-end 0.1.6

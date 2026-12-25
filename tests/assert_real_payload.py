@@ -75,6 +75,7 @@ NULL_OK = [
     ("openwrt-*", "tailscale_*", "no tailscale"),
     ("openwrt-*", "zerotier_networks", "no zerotier"),
     ("openwrt-*", "ups_*", "no upsc"),
+    ("openwrt-*", "openvpn_tunnels", "no OpenVPN"),
     ("openwrt-*", "wifi_*", "no radio"),
     ("openwrt-*", "lan_ports", "br-lan is an empty bridge"),
     ("openwrt-*", "wan_link_dev", "eth0 is a veth with no port below it"),
@@ -91,9 +92,11 @@ NULL_OK = [
     ("openwrt-*", "board_name", "no /tmp/sysinfo (preinit never ran) and no device tree on x86"),
     ("openwrt-24.10", "upgradable_packages", "no package lists: opkg update never ran"),
     ("openwrt-master", "upgradable_packages", "no apk index: apk update never ran (/var/cache/apk is tmpfs)"),
+    ("*/*", "failed_units", "no systemd runs in a container"),
     ("*/*", "tailscale_*", "no tailscale"),
     ("*/*", "zerotier_networks", "no zerotier"),
     ("*/*", "ups_*", "no upsc"),
+    ("*/*", "openvpn_tunnels", "no OpenVPN"),
     ("*/*", "teamspeak_servers", "no TeamSpeak server"),
     ("*/*", "ts3_process", "no TeamSpeak server"),
     ("*/*", "ports", "nothing listens in the container"),
@@ -142,6 +145,11 @@ NF_STAT_GAP_VERSIONS = ("0.1.12",)
 NF_STAT_GAP = re.compile(r"^(\./)?agent_openwrt\.sh: line \d+: can't open /proc/net/stat/nf_conntrack: no such file$")
 
 
+# The root of a router started from an initramfs image. No partition is
+# mounted there, and an empty list of filesystems is what was measured.
+RAM_ROOTS = ("tmpfs", "rootfs", "ramfs")
+
+
 def check_t0(c, tag, base):
     """T0 (C1): the image's busybox bounds a df that hangs. Three bounded df
     calls (df_root, df_fs, df_inode) of 5 s each, the rest of the run as
@@ -157,7 +165,7 @@ def check_t0(c, tag, base):
         cs = 10 ** 9
     c.check("%s: a df that hangs costs the run its three bounded calls, nothing more (%s cs, under 3000)" % (tag, cs), cs < 3000)
     c.check("%s: what df would have measured is unknown, not invented" % tag,
-            p.get("hdd") is None and p.get("filesystems") == [] and p.get("inode_usage") is None)
+            p.get("hdd") is None and p.get("filesystems") is None and p.get("inode_usage") is None)
     c.check("%s: collect_errors names the three df calls (got %r)" % (tag, p.get("collect_errors")),
             p.get("collect_errors") == ["timeout:df_root", "timeout:df_fs", "timeout:df_inode"])
 
@@ -599,6 +607,10 @@ def main(argv):
         for r in runs:
             payloads[r] = check_owrt_run(c, prefix + r, os.path.join(out, prefix + r), version, allow, nf_stat)
         core = owrt_core(profile)
+        # hw_smoke.sh writes what the root of the router is.
+        root_fs = (read(os.path.join(out, "root_fs.txt")) or "").strip() if profile == "hw" else ""
+        if root_fs in RAM_ROOTS:
+            core["filesystems"] = P("a list, and empty is right on a router that runs from RAM", lambda v: isinstance(v, list))
         if single:
             if payloads["r1"] is not None:
                 check_core(c, prefix + "r1", payloads["r1"], core, None, OWRT_DELTA)

@@ -146,8 +146,12 @@ wdnsm = payload("wdnsm")
 wrss1, wrss2 = payload("wrss1"), payload("wrss2")
 # C1: the bounded calls (run-in-container.sh wbnd1..wbnd7).
 wbnd = {t: payload(t) for t in ("wbnd1", "wbnd2", "wbnd3", "wbnd4", "wbnd5", "wbnd6", "wbnd7",
-                                 "wbnd8", "wbnd9", "wbnd10")}
+                                 "wbnd8", "wbnd9", "wbnd10", "wbnd11", "wbnd12", "wbnd13")}
 nft_runs = by_run("nft_calls.log")
+iwinfo_runs = by_run("iwinfo_calls.log")
+def bnd_radios(t):
+    """{radio: (channel, clients)} of a run."""
+    return {r["radio"]: (r["channel"], r["clients"]) for r in wbnd[t]["wifi_radios"]}
 def bnd_cs(t):
     v = text(f"{t}_cs.txt") or ""
     return int(v) if v.isdigit() else 10 ** 9
@@ -442,7 +446,7 @@ checks = {
     "link roles: the WAN device is reported, the LTE rate is measured on the second run": d["wan_l3_device"] == "eth0" and d1["net_lte"] is None and isinstance(d["net_lte"], (int, float)),
     "no interfaces at all: no WAN device, no LTE rate": d3["wan_l3_device"] is None and d3["net_lte"] is None,
     "the log is trimmed on a router that has no stat applet": 0 < log_size <= 40000,
-    "version reported": d.get("version") == "0.1.16",
+    "version reported": d.get("version") == "0.1.17",
     # --- storage and SMART (CORE 2.3, 2.7; CORE e2e #22-#39, #44, #45) ---
     # CORE e2e #22
     "omnia: storage_disks has sda and no loop*, mtdblock*, zram* - and no mmcblk0; emmc is null":
@@ -551,6 +555,8 @@ checks = {
     "filesystems: a mount point with a space, a # and quotes arrives whole, escaped":
         [f["mount"] for f in d["filesystems"]] == ["/", "/srv", '/mnt/usb #1 "disk"']
         and d["filesystems"][2]["device"] == "/dev/sdb1" and d["filesystems"][2]["fstype"] == "ext4",
+    "filesystems: which of them is read-only, null when nobody could look":
+        [f["ro"] for f in d["filesystems"]] == [False, True, True] and {f["ro"] for f in d4["filesystems"]} == {None},
     "agent_tools: flags typed; smart_probe_running_s null when idle":
         d["agent_tools"] == {"smartctl": True, "smart_drivedb": False, "hostapd_cli": True, "iw": True, "pkg_manager": None,
                              "smart_probe_age_s": d["agent_tools"]["smart_probe_age_s"], "smart_probe_running_s": None,
@@ -959,6 +965,10 @@ checks = {
     "wan: the latency ping leaves through the WAN device, as the wan_internet echo does - never by the route, which may be the LTE backup (R44)":
         wpath[0]["wan_latency_ms"] == 2.3
         and [c for c in ping_runs.get("wpath1", []) if "-c 2" in c] == ["-I eth2 -c 2 -W 1 -w 3 203.0.113.1"],
+    "lte: the echo through the backup, every 15 minutes, and three lost in a row are the verdict":
+        [json.load(open(f"{out}/wecho{i}.json"))["lte_internet"] for i in range(1, 8)] == [True, True, True, True, False, False, True]
+        and [len([c for c in ping_runs.get(f"wecho{i}", []) if "-I lo " in c]) for i in range(1, 8)] == [1, 0, 2, 2, 2, 0, 1],
+    "lte: no backup, no echo": d3["lte_internet"] is None,
     "wan: no WAN device, no WAN latency (R44)":
         wpath[5]["wan_latency_ms"] is None,
     "wifi: a client-mode uplink's AP is no client of this router - the sum is the access points' stations only (R74)":
@@ -980,7 +990,7 @@ checks = {
         wbnd["wbnd2"]["collect_errors"] == ["skipped:df_root"] and wbnd["wbnd2"]["hdd"] is None and text("wbnd2_skip.txt") == ""
         and wbnd["wbnd3"]["collect_errors"] == [] and isinstance(wbnd["wbnd3"]["hdd"], int),
     "bounded: a process the kernel still holds keeps its tag skipped while it lives, then it is asked again and syslog says so (C1)":
-        wbnd["wbnd4"]["collect_errors"] == ["stuck:df_fs"] and wbnd["wbnd4"]["filesystems"] == []
+        wbnd["wbnd4"]["collect_errors"] == ["stuck:df_fs"] and wbnd["wbnd4"]["filesystems"] is None
         and (text("wbnd4_skip.txt") or "").startswith("df_fs ")
         and wbnd["wbnd5"]["collect_errors"] == [] and len(wbnd["wbnd5"]["filesystems"]) > 0 and text("wbnd5_skip.txt") == ""
         and any("df_fs" in l and "uz skoncil" in l for l in bnd_log.get("wbnd5", [])),
@@ -991,6 +1001,7 @@ checks = {
         and wbnd["wbnd7"]["collect_errors"] == ["skipped:df_root"],
     "bounded: btrfs, nft, wg, top and logread that hang are each killed at their bound, and what they would have told is unknown, not empty (C1)":
         wbnd["wbnd8"]["collect_errors"] == ["timeout:btrfs", "timeout:nft", "timeout:wg", "timeout:top", "timeout:logread"]
+        and wbnd["wbnd8"]["service_restarts"] is None and wbnd["wbnd10"]["service_restarts"] is not None
         and all(wbnd["wbnd8"][k] is None for k in ("btrfs_errors", "firewall_enabled", "fw_accepted", "fw_dropped",
                                                    "fw_rejected", "wireguard_peers", "top_cpu_processes", "top_ram_processes",
                                                    "log_errors_24h"))
@@ -1003,6 +1014,19 @@ checks = {
         and wbnd["wbnd10"]["firewall_enabled"] is True and len(wbnd["wbnd10"]["wireguard_peers"]) == 2
         and len(wbnd["wbnd10"]["top_cpu_processes"]) > 0 and len(nft_runs.get("wbnd10", [])) > 0
         and text("wbnd10_scratch.txt") == "top.out 0 logread.out 0",
+    "bounded: a radio whose driver is stuck costs one limit - it stays in the list with what hostapd said of it, the others are there, and nobody knows how many clients there are (C1)":
+        wbnd["wbnd11"]["collect_errors"] == ["timeout:netifd", "timeout:tailscale", "timeout:wifi:phy0-ap0"]
+        and wbnd["wbnd11"]["tailscale_up"] is None and wbnd["wbnd11"]["tailscale_peers"] is None
+        and bnd_radios("wbnd11") == {**bnd_radios("wbnd13"), "phy0-ap0": (None, 4)}
+        and wbnd["wbnd11"]["wifi_clients_count"] is None and bnd_cs("wbnd11") < 2500
+        and len([c for c in iwinfo_runs.get("wbnd11", []) if c.startswith("phy0-ap0")]) == 1,
+    "bounded: the next run leaves the stuck radio alone, the one after asks it, and no file with the clients' addresses stays (C1)":
+        wbnd["wbnd12"]["collect_errors"] == ["skipped:tailscale", "skipped:wifi:phy0-ap0"]
+        and [c for c in iwinfo_runs.get("wbnd12", ["phy0-ap0"]) if c.startswith("phy0-ap0")] == []
+        and wbnd["wbnd12"]["wifi_clients_count"] is None
+        and wbnd["wbnd13"]["collect_errors"] == [] and wbnd["wbnd13"]["wifi_clients_count"] == 14
+        and bnd_radios("wbnd13")["phy0-ap0"][1] == 4
+        and [f for f in (text("wbnd13_priv.txt") or "wifi.none").split() if f.startswith("wifi.")] == [],
     "bounded: a child gone just before each of 60 calls interrupts the FIFO's open, and every call is still bounded and answered, ash's \"can't open\" never shown (C1)":
         wbndl.get("race") == ["60/60"] and "can't open" not in (text("wbndl.txt") or ""),
     "bounded: a child gone 3 s into a 5 s bound restarts busybox's read -t, the call still ends within the bound and a slice (C1)":
@@ -1358,12 +1382,13 @@ checks.update({
 # uplink is judged on) and uplink.cache (the verdict of a result not yet
 # acknowledged), one page each. 0.1.15: 29 - fdb.cache (the bridge's client
 # counts, kept for 300 s); the bounded calls' scratch files are left empty,
-# no page, and their FIFO is no regular file.
+# no page, and their FIFO is no regular file. 0.1.17: 30 - lte-echo.state
+# (when the backup was asked last and what came of it).
 FORK_BUDGET = 183
 FORK_SLACK = 9
 MAX_RSS_KB = 6144
 SHELL_ANON_KB = 768
-PRIV_MAX_PAGES = 29
+PRIV_MAX_PAGES = 30
 def bud(name):
     """(forks or None, CPU ms by wait4, max RSS kB) of a run under `time`."""
     forks = text(f"{name}_forks.txt")

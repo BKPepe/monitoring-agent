@@ -29,6 +29,7 @@ HEAVY_OP_INTERVAL_HOURS="24" # How often the expensive checks rerun (SMART, USB,
 REMOTE_ACTIONS_ENABLED="0"   # "1" enables HMAC-signed remote actions from the server
 ALLOWED_ACTIONS="restart_service,reboot_server"
 RESTART_SERVICES=""          # The services restart_service may restart, comma-separated. Empty = none
+IGNORE_UNITS=""              # Failed systemd units not to report, comma-separated
 # ===========================
 
 # Numeric output must not depend on the host locale: with a comma-decimal
@@ -55,6 +56,7 @@ fi
 [ -n "$STATUS_REMOTE_ACTIONS_ENABLED" ] && REMOTE_ACTIONS_ENABLED="$STATUS_REMOTE_ACTIONS_ENABLED"
 [ -n "$STATUS_ALLOWED_ACTIONS" ] && ALLOWED_ACTIONS="$STATUS_ALLOWED_ACTIONS"
 [ -n "$STATUS_RESTART_SERVICES" ] && RESTART_SERVICES="$STATUS_RESTART_SERVICES"
+[ -n "$STATUS_IGNORE_UNITS" ] && IGNORE_UNITS="$STATUS_IGNORE_UNITS"
 
 # Načtení z externí konfigurace 'agent.cfg'
 ScriptPath=$(dirname "$(readlink -f "$0")" 2>/dev/null || dirname "$0")
@@ -80,6 +82,8 @@ if [ -f "$ScriptPath/agent.cfg" ]; then
                 ALLOWED_ACTIONS="$val"
             elif [ "$key" = "RESTART_SERVICES" ]; then
                 RESTART_SERVICES="$val"
+            elif [ "$key" = "IGNORE_UNITS" ]; then
+                IGNORE_UNITS="$val"
             fi
         fi
     done < "$ScriptPath/agent.cfg"
@@ -131,7 +135,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.6"
+AGENT_VERSION="0.1.7"
 LOG_FILE="$ScriptPath/agent.log"
 # One state file for every between-run delta (CPU, disk I/O, network, forks,
 # TS3 CPU), written once per run next to the script. It used to be four files,
@@ -188,7 +192,7 @@ for arg in "$@"; do
             echo "Konfigurace:"
             echo "  Cte nastaveni ze souboru agent.cfg nebo z promendych prostredi:"
             echo "  STATUS_API_URL, STATUS_AGENT_KEY, STATUS_AUTO_UPDATE, STATUS_HEAVY_OP_INTERVAL_HOURS,"
-            echo "  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES"
+            echo "  STATUS_REMOTE_ACTIONS_ENABLED, STATUS_ALLOWED_ACTIONS, STATUS_RESTART_SERVICES, STATUS_IGNORE_UNITS"
             exit 0
             ;;
         --version|-V)
@@ -327,6 +331,20 @@ bk_ask() { # SECONDS COMMAND...
 bk_now() { printf '%(%s)T' -1 2>/dev/null || date +%s; }
 now_ts=$(bk_now)
 
+# The agent's own run, for the report: how long it takes and how much CPU time
+# it and all it starts cost. The uptime is a clock that no time step moves.
+bk_uptime_cs() { local up=""; read -r up _ 2>/dev/null < /proc/uptime; up=${up/./}; case "$up" in ''|*[!0-9]*) ;; *) echo "$((10#$up))" ;; esac; }
+bk_run_cpu_ms() {
+    local line="" f clk
+    read -r line 2>/dev/null < "/proc/$$/stat"
+    read -r -a f <<< "${line##*) }"
+    clk=$(getconf CLK_TCK 2>/dev/null)
+    case "$clk" in ''|*[!0-9]*|0) clk=100 ;; esac
+    [[ "${f[11]} ${f[12]} ${f[13]} ${f[14]}" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || return 0
+    echo "$(( (f[11] + f[12] + f[13] + f[14]) * 1000 / clk ))"
+}
+bk_run_began=$(bk_uptime_cs)
+
 # Remembers a file (by its sha256) this host will never install. With a
 # time limit a server that kept offering a bad file had every host download
 # it again, and a rolled-back one installed and on probation again, once a
@@ -405,7 +423,7 @@ pb_new=""
 [ "$DRY_RUN" = "1" ] || bk_probation_check
 
 # Previous-run state, read as plain key=value lines - never eval'ed.
-st_boot_id=""; st_cpu=""; st_diskio=""; st_net=""; st_forks=""; st_ts3=""; st_procs=""
+st_boot_id=""; st_cpu=""; st_diskio=""; st_net=""; st_forks=""; st_ts3=""; st_procs=""; st_runcpu=""
 if [ -f "$STATE_FILE" ]; then
     while IFS='=' read -r st_k st_v; do
         case "$st_k" in
@@ -416,6 +434,7 @@ if [ -f "$STATE_FILE" ]; then
             forks) st_forks="$st_v" ;;
             ts3) st_ts3="$st_v" ;;
             procs) st_procs="$st_v" ;;
+            runcpu) case "$st_v" in ''|*[!0-9]*) ;; *) st_runcpu="$st_v" ;; esac ;;
         esac
     done < "$STATE_FILE"
 fi
@@ -520,7 +539,8 @@ fi
 # actually filling up - the OpenWrt agent has reported per-mount usage for a
 # while, the VPS agent did not, so the storage card showed top writers but no
 # sizes at all. Same output shape as agent_openwrt.sh on purpose.
-filesystems_json="[]"
+# null until df answered: an empty list would say that there are no disks.
+filesystems_json="null"
 if command -v df >/dev/null 2>&1; then
     df_has_type=1
     df_out=$(bk_ask 5 df -PT)
@@ -537,6 +557,15 @@ if command -v df >/dev/null 2>&1; then
     fi
     if [ -n "$df_out" ]; then
         filesystems_json=$(echo "$df_out" | awk -v has_type="$df_has_type" '
+            BEGIN {
+                # How each mount is mounted. Linux turns a disk read-only after a
+                # fault, on ext4 a newer kernel says rw and adds emergency_ro.
+                # The last line of a mount point is the one in use.
+                while ((getline l < "/proc/mounts") > 0) {
+                    split(l, f, " "); gsub(/\\040/, " ", f[2]);
+                    ro[f[2]] = (("," f[4] ",") ~ /,(emergency_)?ro,/) ? "true" : "false";
+                }
+            }
             NR == 1 { next }
             {
                 # Right-anchored on the Capacity column ("42%"): a device or a
@@ -560,16 +589,17 @@ if command -v df >/dev/null 2>&1; then
                 gsub("%", "", pct);
                 if (pct !~ /^[0-9]+$/) next;
                 # Escaped before they become JSON strings.
+                mode = (mnt in ro) ? ro[mnt] : "null";
                 gsub(/[^[:print:]]/, " ", mnt); gsub(/\\/, "\\\\", mnt); gsub(/"/, "\\\"", mnt);
                 gsub(/[^[:print:]]/, " ", dev); gsub(/\\/, "\\\\", dev); gsub(/"/, "\\\"", dev);
                 gsub(/[^[:print:]"\\]/, " ", type);
-                printf "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\",\"total_kb\":%s,\"used_kb\":%s,\"avail_kb\":%s,\"used_pct\":%s}",
-                       (n++ ? "," : "["), mnt, dev, type, total+0, used+0, avail+0, pct+0;
+                printf "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\",\"total_kb\":%s,\"used_kb\":%s,\"avail_kb\":%s,\"used_pct\":%s,\"ro\":%s}",
+                       (n++ ? "," : "["), mnt, dev, type, total+0, used+0, avail+0, pct+0, mode;
             }
             END { printf "%s", (n ? "]" : "[]") }')
     fi
 fi
-[ -z "$filesystems_json" ] && filesystems_json="[]"
+[ -z "$filesystems_json" ] && filesystems_json="null"
 
 # 3.05 Inode Usage (%) - stejný df, jen s -i (inode počty místo bloků)
 inode_usage=$(bk_ask 5 df -iP / | tail -n 1 | awk '{print $5}' | tr -d '%')
@@ -765,7 +795,7 @@ fi
 # shell's own file, readable to any user. /proc/1/io is root's alone, so an
 # agent without root said the kernel lacked CONFIG_TASK_IO_ACCOUNTING. Without
 # root the list below holds only the processes this user may read.
-top_io_json="[]"
+top_io_json="null"
 io_accounting_json="null"
 if [ -r /proc/self/io ]; then
     io_accounting_json="true"
@@ -802,7 +832,7 @@ if [ "$io_accounting_json" = "true" ]; then
               printf "%s{\"pid\":%s,\"name\":\"%s\",\"write_bytes\":%s}", (c++ ? "," : "["), $2, n, $1 }
             END { printf "%s", (c ? "]" : "[]") }')
 fi
-[ -z "$top_io_json" ] && top_io_json="[]"
+[ -z "$top_io_json" ] && top_io_json="null"
 
 # 4. Uptime (sekundy)
 # Bez /proc/uptime nevime, jak dlouho stroj bezi - nula by tvrdila, ze se
@@ -978,7 +1008,8 @@ case "$bk_clk" in ''|*[!0-9]*|0) bk_clk=100 ;; esac
 bk_up_cs=$(awk '{ printf "%d", $1 * 100 }' /proc/uptime 2>/dev/null)
 case "$bk_up_cs" in ''|*[!0-9]*) bk_up_cs="" ;; esac
 new_st_procs=""
-top_cpu_json=""; top_ram_json=""
+# null until they are ranked: the first run has no CPU time to compare.
+top_cpu_json="null"; top_ram_json="null"
 if [ -n "$bk_ps_snapshot" ]; then
     # The paths are data read with getline, as for /proc/<pid>/io below: a
     # process gone since ps is skipped, not fatal. Fields after "comm) ":
@@ -1011,15 +1042,17 @@ if [ -n "$bk_ps_snapshot" ]; then
             for (k = 0; k < 5; k++) { bp = ""; best = 0
                 for (pid in c) if (!(pid in uc) && c[pid] > best) { best = c[pid]; bp = pid }
                 if (bp == "") break; uc[bp] = 1; s = s (k ? ", " : "") entry(bp) }
-            print s
+            print (el > 0 ? "[" s "]" : "null")
             s = ""
             for (k = 0; k < 5; k++) { bp = ""; best = -1
                 for (pid in nm) if (!(pid in ur) && rss[pid] ~ /^[0-9]+$/ && rss[pid] + 0 > best) { best = rss[pid] + 0; bp = pid }
                 if (bp == "") break; ur[bp] = 1; s = s (k ? ", " : "") entry(bp) }
-            print s
+            print (s != "" ? "[" s "]" : "null")
         }')
     top_cpu_json=$(printf '%s\n' "$bk_tops" | sed -n 1p)
     top_ram_json=$(printf '%s\n' "$bk_tops" | sed -n 2p)
+    [ -n "$top_cpu_json" ] || top_cpu_json="null"
+    [ -n "$top_ram_json" ] || top_ram_json="null"
 fi
 
 # One TeamSpeak ServerQuery exchange: bk_ts3_query PORT CMD [CMD...]
@@ -1304,6 +1337,10 @@ if [ -f "$HEAVY_CACHE_FILE" ]; then
     heavy_min=$(( ${HEAVY_OP_INTERVAL_HOURS:-24} * 60 ))
     [ "$heavy_min" -lt 1 ] 2>/dev/null && heavy_min=1
     [ -z "$(find "$HEAVY_CACHE_FILE" -mmin +"$heavy_min" 2>/dev/null)" ] && heavy_due=0
+    # "There is no smartctl" is not kept for the day: the first run that finds
+    # it installed asks the disks.
+    [ "$heavy_due" = 1 ] || ! grep -q 'N/A (smartctl' "$HEAVY_CACHE_FILE" 2>/dev/null \
+        || ! command -v smartctl >/dev/null 2>&1 || heavy_due=1
 fi
 smart="N/A"; usb_devices_json="null"; discovered_json=""
 if [ "$heavy_due" = "1" ]; then
@@ -1609,6 +1646,32 @@ bk_restart_json() {
     if [ -n "$out" ]; then echo "[$out]"; else echo null; fi
 }
 
+# What systemd lists as failed, twenty names at most and how many there are.
+# Null without systemd and when it does not answer: an empty list would say
+# that nothing failed. IGNORE_UNITS is this server's own word on what is not
+# worth a report, a name without a suffix is a service.
+bk_failed_units_json() {
+    local out
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
+        && out=$(bk_ask 5 systemctl list-units --state=failed --no-legend --plain --no-pager) || { echo null; return 0; }
+    printf '%s\n' "$out" | BK_SKIP="$IGNORE_UNITS" awk '
+        BEGIN {
+            bs = sprintf("%c", 92)
+            n = split(ENVIRON["BK_SKIP"], s, /[ \t,]+/)
+            for (i = 1; i <= n; i++) if (s[i] != "") { skip[s[i]] = 1; skip[s[i] ".service"] = 1 }
+        }
+        # Older systemd puts a dot in front of the name even with --plain.
+        { u = ($1 ~ /[.]/) ? $1 : $2 }
+        u !~ /^[A-Za-z0-9:_.@\\-]+$/ || (u in skip) { next }
+        {
+            if (++total > 20) next
+            m = split(u, part, bs); u = part[1]
+            for (i = 2; i <= m; i++) u = u bs bs part[i]
+            list = list (total > 1 ? ", " : "") "\"" u "\""
+        }
+        END { printf "{\"total\": %d, \"units\": [%s]}\n", total, list }'
+}
+
 # Restarts a service and sets act_status and act_text to how it went. An exit
 # code of 0 is half an answer: a service can start and end at once. The limit
 # is there because the run lock is held meanwhile. 9>&- closes that lock for
@@ -1653,9 +1716,10 @@ if command -v tailscale >/dev/null 2>&1; then
         # `tailscale status --json` is indented ("BackendState": "Running") -
         # the old pattern without the space never matched, so this was always false.
         echo "$ts_json" | grep -Eq '"BackendState": *"Running"' && tailscale_up_json=true || tailscale_up_json=false
-        tailscale_peers_json=$(echo "$ts_json" | grep -c '"TailscaleIPs"')
-        # Self je v JSONu taky - odecist
-        [ "$tailscale_peers_json" -gt 0 ] 2>/dev/null && tailscale_peers_json=$((tailscale_peers_json - 1))
+        # Peers are the keys of the Peer map, one "nodekey:...": { line each.
+        # TailscaleIPs is in Self and at the top level too, so counting it and
+        # taking one away still said one too many.
+        tailscale_peers_json=$(echo "$ts_json" | grep -c '"nodekey:[0-9a-f]*": *{')
     fi
 fi
 
@@ -1711,11 +1775,23 @@ if command -v nslookup >/dev/null 2>&1; then
     fi
 fi
 
+# Without OpenVPN there is nothing to count, and that is not a zero.
 openvpn_tunnels_json="null"
 if command -v pidof >/dev/null 2>&1; then
     openvpn_tunnels_json=$(pidof openvpn 2>/dev/null | wc -w | tr -d '[:space:]')
-    [ -z "$openvpn_tunnels_json" ] && openvpn_tunnels_json=0
+    [ "$openvpn_tunnels_json" != 0 ] || command -v openvpn >/dev/null 2>&1 || openvpn_tunnels_json=""
+    [ -z "$openvpn_tunnels_json" ] && openvpn_tunnels_json="null"
 fi
+
+failed_units_json=$(bk_failed_units_json)
+[ -n "$failed_units_json" ] || failed_units_json="null"
+
+# The last things before the report is put together.
+agent_run_ms_json="null"
+bk_run_now=$(bk_uptime_cs)
+[ -n "$bk_run_began" ] && [ -n "$bk_run_now" ] && [ "$bk_run_now" -ge "$bk_run_began" ] \
+    && agent_run_ms_json=$(( (bk_run_now - bk_run_began) * 10 ))
+new_st_runcpu=$(bk_run_cpu_ms)
 
 payload=$(cat <<EOF
 {
@@ -1753,14 +1829,15 @@ payload=$(cat <<EOF
   "teamspeak_servers": [$ts3_json_list],
   "ts3_process": $ts3_process_json,
   "zombie_count": $zombie_count_json,
-  "top_cpu_processes": [$top_cpu_json],
-  "top_ram_processes": [$top_ram_json],
+  "top_cpu_processes": $top_cpu_json,
+  "top_ram_processes": $top_ram_json,
   "hostname": "$(json_str "$sys_hostname")",
   "kernel": "$(json_str "$sys_kernel")",
   "timezone": "$(json_str "$sys_timezone")",
   "reboot_required": $reboot_required_json,
   "updates": $updates_json,
   "restart_services": $(bk_restart_json),
+  "failed_units": $failed_units_json,
   "cloud_provider": $cloud_provider_json,
   "tcp_retrans": $tcp_retrans_json,
   "conntrack_count": $conntrack_count_json,
@@ -1776,7 +1853,10 @@ payload=$(cat <<EOF
   "dns_latency_ms": $dns_latency_ms_json,
   "openvpn_tunnels": $openvpn_tunnels_json,
   "usb_devices": $usb_devices_json,
-  "discovered_services": [$discovered_json]
+  "discovered_services": [$discovered_json],
+  "agent_run_ms": $agent_run_ms_json,
+  "agent_prev_cpu_ms": ${st_runcpu:-null},
+  "agent_time": $(bk_now)
 }
 EOF
 )
@@ -1790,6 +1870,7 @@ EOF
     if [ -n "$new_st_forks" ]; then printf 'forks=%s\n' "$new_st_forks"; fi
     if [ -n "$new_st_ts3" ]; then printf 'ts3=%s\n' "$new_st_ts3"; fi
     if [ -n "$new_st_procs" ]; then printf 'procs=%s\n' "$new_st_procs"; fi
+    if [ -n "$new_st_runcpu" ]; then printf 'runcpu=%s\n' "$new_st_runcpu"; fi
 } > "$STATE_FILE.tmp" 2>/dev/null && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null \
     || log_message "VAROVANI: stav se nepodarilo ulozit do $STATE_FILE - delta metriky (CPU, sit, disk) zustanou null."
 
@@ -2232,4 +2313,4 @@ if [ "$AUTO_UPDATE" = "1" ]; then
 fi
 
 log_message "Hotovo."
-# bk-agent-end 0.1.6
+# bk-agent-end 0.1.7

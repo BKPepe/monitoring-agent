@@ -4,6 +4,8 @@
 # indented, "key": value with a space, a top-level TailscaleIPs, Self with its
 # own, and two peers in the Peer map keyed by their node keys (R41). Keys and
 # addresses are made up; Documentation addresses stand in for Tailscale's 100.64/10.
+# BK_STUB_HANG=tailscale: a daemon that does not answer (C1).
+case " $BK_STUB_HANG " in *" tailscale "*) exec sleep 30 ;; esac
 [ "$BK_STUB_TAILSCALE" = up ] && [ "$*" = "status --json" ] || exit 1
 cat <<'J'
 {

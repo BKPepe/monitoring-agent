@@ -9,7 +9,7 @@ param(
     [switch]$SelfCheck
 )
 
-$AGENT_VERSION = "0.1.3"
+$AGENT_VERSION = "0.1.4"
 
 # -SelfCheck is the self-update's behaviour gate: before a downloaded copy may
 # replace this file, the updater runs it with -SelfCheck, and it has to collect,
@@ -176,6 +176,28 @@ function Write-AgentLog {
 # PowerShell a log line written inside such a function becomes part of its
 # return value (and a non-empty "reason" out of nothing).
 
+# Runs a program and gives what it printed, null when it does not end in time.
+# One that hangs would hold every report.
+function Invoke-Limited([string]$File, [string]$Arguments, [int]$Seconds) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $File
+    $info.Arguments = $Arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $run = [System.Diagnostics.Process]::Start($info)
+    $text = $run.StandardOutput.ReadToEndAsync()
+    $null = $run.StandardError.ReadToEndAsync()
+    if (-not $run.WaitForExit($Seconds * 1000)) {
+        try { $run.Kill() } catch {}
+        return $null
+    }
+    # What the program left running may hold its output open.
+    if (-not $text.Wait(1000)) { return $null }
+    return $text.Result
+}
 function Get-UnixNow { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 
 # A small state file through a temporary name and a rename: a run killed
@@ -573,6 +595,8 @@ try {
     } catch { Write-AgentLog "VAROVANI: CPU nelze zmerit: $($_.Exception.Message)" }
 }
 
+$runWatch = [System.Diagnostics.Stopwatch]::StartNew()
+
 # --- RAM: využitá fyzická paměť v % ---
 $ram = $null
 $os_info = $null
@@ -583,15 +607,27 @@ try {
     if ($totalKb -gt 0) { $ram = [math]::Round((($totalKb - $freeKb) / $totalKb) * 100, 1) }
 } catch { Write-AgentLog "VAROVANI: RAM nelze zmerit: $($_.Exception.Message)" }
 
-# --- Disk: zaplnění systémového disku (obvykle C:) v % ---
+# --- Disk: zaplnění systémového disku (obvykle C:) v %, a všechny místní disky ---
+# The shape of agent.sh. The system drive is marked, its limit is watched
+# through hdd. null until Windows answered.
 $hdd = $null
+$filesystems = $null
 try {
     $systemDrive = $env:SystemDrive
     if (-not $systemDrive) { $systemDrive = "C:" }
-    $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$systemDrive'"
-    if ($disk -and [double]$disk.Size -gt 0) {
-        $hdd = [math]::Round((([double]$disk.Size - [double]$disk.FreeSpace) / [double]$disk.Size) * 100, 1)
-    }
+    $drives = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction Stop)
+    $filesystems = @(foreach ($disk in $drives) {
+        $size = [double]$disk.Size
+        if ($size -le 0) { continue }
+        $free = [double]$disk.FreeSpace
+        $isSystem = $disk.DeviceID -eq $systemDrive
+        if ($isSystem) { $hdd = [math]::Round((($size - $free) / $size) * 100, 1) }
+        [ordered]@{
+            mount = [string]$disk.DeviceID; device = [string]$disk.DeviceID; fstype = [string]$disk.FileSystem
+            total_kb = [int64]($size / 1024); used_kb = [int64](($size - $free) / 1024); avail_kb = [int64]($free / 1024)
+            used_pct = [int][math]::Ceiling((($size - $free) / $size) * 100); system = $isSystem
+        }
+    })
 } catch { Write-AgentLog "VAROVANI: disk nelze zmerit: $($_.Exception.Message)" }
 
 # --- Swap (stránkovací soubor): využití v % ---
@@ -712,9 +748,11 @@ try {
 } catch {}
 
 # --- TOP procesy dle CPU a RAM ---
-$topCpuProcesses = @()
-$topRamProcesses = @()
+# null until they are ranked: the first run has no CPU time to compare.
+$topCpuProcesses = $null
+$topRamProcesses = $null
 try {
+    $cpuOf = @{}
     $cpuCores = [Environment]::ProcessorCount
     $procSample2 = Get-Process -ErrorAction Stop | Select-Object Id, ProcessName, TotalProcessorTime, WorkingSet64
     $stateFile = Join-Path $env:TEMP "status_agent_win_proc.json"
@@ -750,16 +788,17 @@ try {
                 if ($p.TotalProcessorTime -and $prevProcMap.ContainsKey([int]$p.Id)) {
                     $deltaMs = $p.TotalProcessorTime.TotalMilliseconds - $prevProcMap[[int]$p.Id]
                     if ($deltaMs -gt 0 -and $cpuCores -gt 0) {
-                        [PSCustomObject]@{ name = $p.ProcessName; cpu = [math]::Round(($deltaMs / 1000.0 / $elapsedSec / $cpuCores) * 100, 1) }
+                        $cpuOf[[int]$p.Id] = [math]::Round(($deltaMs / 1000.0 / $elapsedSec / $cpuCores) * 100, 1)
+                        [PSCustomObject]@{ name = $p.ProcessName; cpu = $cpuOf[[int]$p.Id]; ram_mb = [math]::Round($p.WorkingSet64 / 1MB, 1) }
                     }
                 }
             }
-            $topCpuProcesses = $cpuRanked | Sort-Object -Property cpu -Descending | Select-Object -First 5
+            $topCpuProcesses = @($cpuRanked | Sort-Object -Property cpu -Descending | Select-Object -First 5)
         }
     }
 
-    $topRamProcesses = $procSample2 | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 5 |
-        ForEach-Object { [PSCustomObject]@{ name = $_.ProcessName; ram_mb = [math]::Round($_.WorkingSet64 / 1MB, 1) } }
+    $topRamProcesses = @($procSample2 | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 5 |
+        ForEach-Object { [PSCustomObject]@{ name = $_.ProcessName; cpu = $cpuOf[[int]$_.Id]; ram_mb = [math]::Round($_.WorkingSet64 / 1MB, 1) } })
 } catch {}
 
 # --- SMART stav disků ---
@@ -778,7 +817,7 @@ try {
     }
 } catch {}
 
-# --- Naslouchající TCP porty ---
+# --- Naslouchající porty, TCP i UDP ---
 # null until one of the two ways answered: an empty list is "nothing listens",
 # and the server takes the services that watch a port for DOWN on it.
 $ports = $null
@@ -788,6 +827,13 @@ try {
 } catch {
     try {
         $ports = Get-NetstatListenPorts @(netstat -an)
+    } catch {}
+}
+# UDP has no "listening". From 49152 up are the ports Windows lends to clients.
+if ($null -ne $ports) {
+    try {
+        $udp = @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $_.LocalPort -lt 49152 } | Select-Object -ExpandProperty LocalPort)
+        $ports = @(@($ports) + $udp | Sort-Object -Unique)
     } catch {}
 }
 
@@ -817,17 +863,15 @@ try {
             try {
                 $json = Get-Content $stateFileTs -Raw | ConvertFrom-Json
                 $elapsedSec = ($nowTicks - $json.ticks) / 10000000.0
-                if ($elapsedSec -gt 0.1) {
-                    $cpuDeltaMs = $cpuMsNow - $json.cpuMs
-                    $cpuCores = [Environment]::ProcessorCount
-                    if ($cpuDeltaMs -gt 0 -and $cpuCores -gt 0) {
-                        $ts3Cpu = [math]::Round(($cpuDeltaMs / 1000.0 / $elapsedSec / $cpuCores) * 100, 1)
-                    }
+                $cpuDeltaMs = $cpuMsNow - $json.cpuMs
+                # Percent of one core, as the Linux agents count it, and only against the same process.
+                if ($elapsedSec -gt 0.1 -and [int]$json.pid -eq $proc.Id -and $cpuDeltaMs -ge 0) {
+                    $ts3Cpu = [math]::Round(($cpuDeltaMs / 1000.0 / $elapsedSec) * 100, 1)
                 }
             } catch {}
         }
         if (-not $SelfCheckMode) {
-            @{ ticks = $nowTicks; cpuMs = $cpuMsNow } | ConvertTo-Json | Set-Content $stateFileTs -ErrorAction SilentlyContinue
+            @{ ticks = $nowTicks; cpuMs = $cpuMsNow; pid = $proc.Id } | ConvertTo-Json | Set-Content $stateFileTs -ErrorAction SilentlyContinue
         }
 
         $ts3Process = @{
@@ -871,7 +915,7 @@ $tailscaleUp = $null
 $tailscalePeers = $null
 try {
     $tsExe = Get-Command tailscale.exe -ErrorAction Stop
-    $tsRaw = & $tsExe.Source status --json 2>$null
+    $tsRaw = Invoke-Limited $tsExe.Source "status --json" 5
     if ($tsRaw) {
         $tsJson = $tsRaw | ConvertFrom-Json
         $tailscaleUp = ($tsJson.BackendState -eq 'Running')
@@ -885,8 +929,8 @@ $zerotierNetworks = $null
 try {
     $ztExe = Get-Command zerotier-cli.bat -ErrorAction SilentlyContinue
     if (-not $ztExe) { $ztExe = Get-Command zerotier-cli -ErrorAction Stop }
-    $ztOut = & $ztExe.Source listnetworks 2>$null
-    if ($ztOut) { $zerotierNetworks = @($ztOut | Where-Object { $_ -match ' OK ' }).Count }
+    $ztOut = Invoke-Limited $ztExe.Source "listnetworks" 5
+    if ($ztOut) { $zerotierNetworks = @($ztOut -split "`n" | Where-Object { $_ -match ' OK ' }).Count }
 } catch {}
 
 $upsStatus = $null
@@ -928,8 +972,10 @@ try {
 
 $dnsLatencyMs = $null
 try {
-    $dnsSw = Measure-Command { [System.Net.Dns]::GetHostAddresses('example.com') | Out-Null }
-    $dnsLatencyMs = [math]::Round($dnsSw.TotalMilliseconds, 1)
+    $dnsWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    if ([System.Net.Dns]::GetHostAddressesAsync('example.com').Wait(3000)) {
+        $dnsLatencyMs = [math]::Round($dnsWatch.Elapsed.TotalMilliseconds, 1)
+    }
 } catch {}
 
 $usbDevices = $null
@@ -939,11 +985,23 @@ try {
     $usbDevices = @(Get-PnpDevice -PresentOnly -Status OK -ErrorAction Stop | Where-Object { $_.InstanceId -like 'USB\VID_*' }).Count
 } catch {}
 
+# The agent about itself: what the run before cost. This one leaves its own.
+$prevCpuMs = $null
+$runStateFile = Join-Path $env:TEMP "status_agent_win_run.json"
+try {
+    if (Test-Path $runStateFile) { $prevCpuMs = [int](Get-Content $runStateFile -Raw | ConvertFrom-Json).cpuMs }
+} catch {}
+if (-not $SelfCheckMode) {
+    try {
+        @{ cpuMs = [int][System.Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalMilliseconds } |
+            ConvertTo-Json | Set-Content $runStateFile -ErrorAction SilentlyContinue
+    } catch {}
+}
+
 $payload = @{
     agent_key = $AGENT_KEY
     agent_type = "powershell"
     version = $AGENT_VERSION
-    heavy_op_interval_hours = 24
     os = $os_version
     cpu = $cpu
     cpu_steal = $cpuSteal
@@ -951,6 +1009,7 @@ $payload = @{
     ram = $ram
     swap = $swap
     hdd = $hdd
+    filesystems = $filesystems
     inode_usage = $null
     load1 = $load1
     load5 = $load5
@@ -968,8 +1027,8 @@ $payload = @{
     processes = $processes
     ts3_process = $ts3Process
     zombie_count = $null
-    top_cpu_processes = @($topCpuProcesses)
-    top_ram_processes = @($topRamProcesses)
+    top_cpu_processes = $topCpuProcesses
+    top_ram_processes = $topRamProcesses
     hostname = $sys_hostname
     kernel = $sys_kernel
     timezone = $sys_timezone
@@ -990,6 +1049,9 @@ $payload = @{
     ups_status = $upsStatus
     ups_battery_pct = $upsBattery
     discovered_services = $discoveredServices
+    agent_run_ms = [int]$runWatch.ElapsedMilliseconds
+    agent_prev_cpu_ms = $prevCpuMs
+    agent_time = Get-UnixNow
 } | ConvertTo-Json -Depth 4
 
 if ($SelfCheckMode) {
@@ -1147,4 +1209,4 @@ if ($AUTO_UPDATE -eq "1" -and $response -and $response.update_available -eq $tru
 Write-AgentLog "Hotovo."
 # The updater requires this to be the file's last line (Test-AgentSentinel).
 # It carries the same version as $AGENT_VERSION; bump both together.
-# bk-agent-end 0.1.3
+# bk-agent-end 0.1.4

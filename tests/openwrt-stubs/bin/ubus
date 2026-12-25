@@ -1,7 +1,11 @@
 #!/bin/sh
 # ubus, as far as the agent asks it. Every call is logged.
 D=/work/stubs/omnia
+# The limit is ubus's own (C1). What follows it is what is asked.
+[ "$1" != -t ] || shift 2
 echo "$*" >> /work/out/ubus_calls.log
+# BK_STUB_HANG=netifd: no answer within the limit, exit 7.
+case " $BK_STUB_HANG $*" in *" netifd "*"call network.interface dump") exit 7 ;; esac
 # One station of `hostapd.<if> get_clients`, in libubox's tab-indented form.
 # The nested capabilities.vht table is there on purpose: a parser that greps
 # for "vht" anywhere reads it as the station's VHT flag.

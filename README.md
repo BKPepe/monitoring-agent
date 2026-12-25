@@ -183,6 +183,48 @@ see the services of the host.
 What systemd can do itself, let it do: with `Restart=on-failure` in the unit a
 crashed service is back in seconds and nobody has to notice.
 
+### What failed, and which disks are mounted read-only
+
+`agent.sh` and `agent.py` name the units systemd lists as failed, twenty at
+most, and how many there are. A unit that fails all the time and nobody minds
+can be left out in `agent.cfg`. A name without a suffix is a service:
+
+```sh
+IGNORE_UNITS="fwupd-refresh, some-old.timer"
+```
+
+It is `null` in the Docker variant, which does not see the host's systemd, and
+on a server without systemd.
+
+Every agent lists the local disks and how full they are. Those for Linux and
+OpenWrt also say which disk is mounted read-only (`ro`). Linux turns a disk with
+errors read-only and everything on it goes on as if nothing had happened, until
+the first thing cannot be saved.
+
+Not every fault shows there. ext4 stops the writes after an error, but on most
+kernels from 5.15 to 6.14 the mount goes on saying `rw`. Newer ones add
+`emergency_ro`, which the agents count as read-only. XFS and F2FS stop without
+a mark as well.
+
+The Docker variant sees the disks mounted under `/host`. Network disks are left
+out of `agent.py`, because one whose server is gone would hold the whole report.
+
+### Does the LTE backup carry data
+
+A modem can be registered, with a SIM that is ready, and still pass nothing.
+From 0.1.17 the router agent sends one ping through the modem's device every 15
+minutes (`lte_internet`). A lost one is repeated in the next two runs and only
+three in a row are a `false`. The monitoring warns about it only where a ping
+has come back before, because some operators drop pings. It is `null` without a
+modem of its own beside the WAN.
+
+### What the agent itself costs
+
+Every report says how long the run took so far (`agent_run_ms`), how much
+processor time the run before it used with everything it started
+(`agent_prev_cpu_ms`, `null` on the first one and after a restart) and what
+time the machine has (`agent_time`).
+
 ### What waits to be updated (`agent.sh`, `agent.py`)
 
 Both agents say how many packages wait for an update, how many of those are

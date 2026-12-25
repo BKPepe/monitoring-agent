@@ -235,7 +235,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.16"
+AGENT_VERSION="0.1.17"
 LOG_FILE="/tmp/status-agent-openwrt.log"
 NET_STATE_FILE="/tmp/status-agent-openwrt-net.state"
 
@@ -1889,7 +1889,7 @@ if [ "$id_cache_end" = "end" ] && [ "$id_cache_age" -ge 0 ] && [ "$id_cache_age"
     os_combined="$ow_distribution $ow_os_version"
 else
     ow_hostname=""; ow_kernel=""; ow_model=""; ow_board_name=""; ow_distribution=""; ow_os_version=""
-    board_json=$(ubus call system board 2>/dev/null)
+    board_json=$(ubus -t 10 call system board 2>/dev/null)
     if [ -n "$board_json" ]; then
         json_load "$board_json"
         json_get_var ow_hostname hostname
@@ -1934,7 +1934,12 @@ wan_up=""; wan_proto=""; wan_uptime="null"; wan_ipv4=""; wan_gateway=""; wan_dns
 # it carries the same fields as the per-interface status calls, of which the
 # agent used to make up to eight a run.
 dump_json=""
-command -v ubus >/dev/null 2>&1 && dump_json=$(ubus call network.interface dump 2>/dev/null)
+# Ten seconds instead of the thirty of ubus. 7 is its word for "no answer in
+# time", and a router whose netifd is stuck must not read as one without a WAN.
+if command -v ubus >/dev/null 2>&1; then
+    dump_json=$(ubus -t 10 call network.interface dump 2>/dev/null)
+    [ $? != 7 ] || bk_bnd_note timeout netifd
+fi
 _bi_list=""
 _bi_loaded=0
 # Scans the dump once into "key|name|proto" lines. This is also the ONLY
@@ -2551,7 +2556,8 @@ fi
 # count was null on every router.
 wifi_clients_count="null"
 
-interfaces_json="[]"
+# Null here and in the lists below is "nobody could look", [] is "there is none".
+interfaces_json="null"
 if [ -f /proc/net/dev ]; then
     interfaces_json=$(awk '
     NR > 2 {
@@ -2891,7 +2897,8 @@ fi
 # Virtualni FS (tmpfs, devtmpfs, proc, sysfs) se vynechavaji - zaplneni
 # ramdisku neni informace o ulozisti. squashfs zustava: je to sice jen pro
 # cteni, ale je uzitecne videt, ze existuje.
-filesystems_json="[]"
+# null until df answered: an empty list would say that there are no disks.
+filesystems_json="null"
 if command -v df >/dev/null 2>&1; then
     # -T (typ FS) umi coreutils i novejsi busybox; kdyz ne, jede se bez typu.
     # Bounded (C1) under its own tag, so a hung data disk does not take hdd
@@ -2910,8 +2917,17 @@ if command -v df >/dev/null 2>&1; then
         # The mount point is everything after the percentage, spaces and all
         # (it was its first word), escaped for JSON like every name the agent
         # sends: a quote in "/mnt/usb #1 "disk"" would have broken the payload.
-        filesystems_json=$(awk -v has_type="$df_has_type" '
+        filesystems_json=$(awk -v has_type="$df_has_type" -v mounts="$BK_PROC/mounts" '
             function esc(s,   o, c, i, n) { gsub(/[\001-\037]/, "", s); if (!index(s, "\\") && !index(s, "\"")) return s; o = ""; n = length(s); for (i = 1; i <= n; i++) { c = substr(s, i, 1); o = o ((c == "\\" || c == "\"") ? "\\" c : c) } return o }
+            BEGIN {
+                # How each mount is mounted. Linux turns a disk read-only after a
+                # fault, on ext4 a newer kernel says rw and adds emergency_ro.
+                # The last line of a mount point is the one in use.
+                while ((getline l < mounts) > 0) {
+                    split(l, f, " "); gsub(/\\040/, " ", f[2]);
+                    ro[f[2]] = (("," f[4] ",") ~ /,(emergency_)?ro,/) ? "true" : "false";
+                }
+            }
             NR == 1 { next }
             {
                 first = has_type ? 7 : 6
@@ -2924,13 +2940,13 @@ if command -v df >/dev/null 2>&1; then
                 if (has_type == 0 && dev ~ /^(tmpfs|devtmpfs|none|proc|sysfs)$/) next;
                 gsub("%", "", pct);
                 if (pct !~ /^[0-9]+$/) next;
-                printf "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\",\"total_kb\":%s,\"used_kb\":%s,\"avail_kb\":%s,\"used_pct\":%s}",
-                       (n++ ? "," : "["), esc(mnt), esc(dev), esc(type), total+0, used+0, avail+0, pct+0;
+                printf "%s{\"mount\":\"%s\",\"device\":\"%s\",\"fstype\":\"%s\",\"total_kb\":%s,\"used_kb\":%s,\"avail_kb\":%s,\"used_pct\":%s,\"ro\":%s}",
+                       (n++ ? "," : "["), esc(mnt), esc(dev), esc(type), total+0, used+0, avail+0, pct+0, (mnt in ro) ? ro[mnt] : "null";
             }
             END { printf "%s", (n ? "]" : "[]") }' "$BK_DF_OUT")
     fi
 fi
-[ -z "$filesystems_json" ] && filesystems_json="[]"
+[ -z "$filesystems_json" ] && filesystems_json="null"
 
 # --- Zapis a cteni po jednotlivych discich ---
 #
@@ -2940,7 +2956,7 @@ fi
 # pri prvnim spusteni (nebo po rebootu, kdy citace spadnou) zustava null,
 # protoze z jednoho odectu rychlost spocitat nelze.
 DISKDEV_STATE_FILE="/tmp/status-agent-openwrt-diskdev.state"
-disk_devices_json="[]"
+disk_devices_json="null"
 # Which disks moved since the previous run. The storage collector below
 # needs it to tell a sleeping disk from a working one, and it comes out of
 # the same awk - reading /proc/diskstats a second time would cost a fork.
@@ -2949,6 +2965,7 @@ diskdev_active=" "
 # and the disk health list have to describe the same disks, and in a test
 # those are the fake root's, not the CI runner's.
 if [ -f "$BK_PROC/diskstats" ]; then
+    disk_devices_json="[]"
     diskdev_now=$bk_mono_s   # the kernel's uptime, see bk_mono_s
     # Kotva $ za nazvem znamenala, ze `mmcblk` sedelo jen na zarizeni doslova
     # pojmenovane "mmcblk" - jenze skutecne se jmenuje mmcblk0. Stejne tak
@@ -2998,7 +3015,7 @@ if [ -f "$BK_PROC/diskstats" ]; then
         { echo "$diskdev_now"; printf '%s\n' "$diskdev_cur"; } > "$DISKDEV_STATE_FILE" 2>/dev/null
     fi
 fi
-[ -z "$disk_devices_json" ] && disk_devices_json="[]"
+[ -z "$disk_devices_json" ] && disk_devices_json="null"
 
 # --- Fyzicke disky, oddily a SMART -------------------------------------------
 #
@@ -3436,7 +3453,8 @@ if [ -f /etc/config/mwan3 ]; then
     # The uci rules and the status go through ONE awk, split by a marker
     # line uci never prints. Nothing is printed when mwan3 printed nothing,
     # and the defaults stay.
-    _mw_out=$({ uci -q show mwan3 2>/dev/null; echo '@@bk-mwan3-status@@'; mwan3 status 2>/dev/null; } | awk '
+    bk_bounded 8 mwan3 "$BK_BND_OUT" mwan3 status
+    _mw_out=$({ uci -q show mwan3 2>/dev/null; echo '@@bk-mwan3-status@@'; } | awk '
     $0 == "@@bk-mwan3-status@@" { st_part = 1; next }
     !st_part {
         eq = index($0, "="); if (!eq) next;
@@ -3472,7 +3490,7 @@ if [ -f /etc/config/mwan3 ]; then
         gw = (dpol != "" && nm[dpol] == 1) ? mb[dpol] : "";
         if (gw !~ /^[A-Za-z0-9_.-]+$/) gw = "";
         printf "G%s\n[%s]", gw, js
-    }')
+    }' - "$BK_BND_OUT")
     case "$_mw_out" in
         G*"$BK_NL"*)
             mwan3_active_gw=${_mw_out%%"$BK_NL"*}; mwan3_active_gw=${mwan3_active_gw#G}
@@ -3916,7 +3934,7 @@ if command -v ubus >/dev/null 2>&1; then
         [ -n "$_wp_lan" ] && BK_LAN_BRIDGE="$_wp_lan"
     fi
     bk_lan_caps <<EOF_UBUS_DEV
-$(ubus call network.device status 2>/dev/null)
+$(ubus -t 10 call network.device status 2>/dev/null)
 EOF_UBUS_DEV
     bk_lan_ports
 fi
@@ -4986,7 +5004,8 @@ if command -v uqmi >/dev/null 2>&1; then
     fi
 elif command -v mmcli >/dev/null 2>&1; then
     # mmcli prints the LTE signal-to-noise ratio as "s/n:", never "sinr".
-    mm_out=$(mmcli -m any --signal-get 2>/dev/null)
+    bk_bounded 5 modem "$BK_BND_OUT" mmcli -m any --signal-get
+    mm_out=$(cat "$BK_BND_OUT")
     if [ -n "$mm_out" ]; then
         _q=$(echo "$mm_out" | grep -i "rsrp" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_rsrp="$_q"
         _q=$(echo "$mm_out" | grep -i "rsrq" | awk -F: '{gsub(/[^0-9.-]/, "", $2); print $2}'); [ -n "$_q" ] && lte_rsrq="$_q"
@@ -4996,16 +5015,19 @@ fi
 # Fallback: Turris/OpenWrt s ModemManager pres ubus, kdyz uqmi/mmcli chybi
 if [ "$lte_rsrp" = "null" ] || [ -z "$lte_rsrp" ]; then
     if command -v mmcli >/dev/null 2>&1; then
-        mm_id=$(mmcli -L 2>/dev/null | sed -n 's#.*/Modem/\([0-9]*\).*#\1#p' | head -1)
+        bk_bounded 5 modem "$BK_BND_OUT" mmcli -L
+        mm_id=$(sed -n 's#.*/Modem/\([0-9]*\).*#\1#p' "$BK_BND_OUT" | head -1)
         if [ -n "$mm_id" ]; then
-            mmcli -m "$mm_id" --signal-setup=5 >/dev/null 2>&1
-            mm_sig=$(mmcli -m "$mm_id" --signal-get 2>/dev/null)
+            bk_bounded 5 modem "$BK_BND_OUT" mmcli -m "$mm_id" --signal-setup=5
+            bk_bounded 5 modem "$BK_BND_OUT" mmcli -m "$mm_id" --signal-get
+            mm_sig=$(cat "$BK_BND_OUT")
             [ -n "$mm_sig" ] && {
                 lte_rsrp=$(echo "$mm_sig" | sed -n 's/.*rsrp:[[:space:]]*\(-\?[0-9.]*\).*/\1/p' | head -1)
                 lte_rsrq=$(echo "$mm_sig" | sed -n 's/.*rsrq:[[:space:]]*\(-\?[0-9.]*\).*/\1/p' | head -1)
                 lte_sinr=$(echo "$mm_sig" | sed -n 's|.*s/n:[[:space:]]*\(-\?[0-9.]*\).*|\1|p' | head -1)
             }
-            mm_info=$(mmcli -m "$mm_id" 2>/dev/null)
+            bk_bounded 5 modem "$BK_BND_OUT" mmcli -m "$mm_id"
+            mm_info=$(cat "$BK_BND_OUT")
             [ -n "$mm_info" ] && {
                 lte_carrier=$(echo "$mm_info" | sed -n "s/.*operator name:[[:space:]]*'\?\([^'|]*\).*/\1/p" | head -1 | sed 's/[[:space:]]*$//')
                 lte_band=$(echo "$mm_info" | sed -n 's/.*bands:[[:space:]]*\([^|]*\).*/\1/p' | head -1 | sed 's/[[:space:]]*$//')
@@ -5029,7 +5051,7 @@ fi
 # One logread for everything below (it used to dump the whole ring buffer
 # once per service - five to seven times a minute - and once more for the
 # error counts) and a single awk pass for all services.
-service_restarts_json="{}"
+service_restarts_json="null"
 # The ring goes to a file in the private directory, not into the shell (about
 # 1 MB on Turris' syslog-ng), and logread is bounded: logd can stall, and on
 # Turris /var/log may sit on a disk. The file is emptied once log_buf has its
@@ -5334,14 +5356,14 @@ fi
 tailscale_up_json="null"
 tailscale_peers_json="null"
 if command -v tailscale >/dev/null 2>&1; then
-    ts_json=$(tailscale status --json 2>/dev/null)
-    if [ -n "$ts_json" ]; then
+    bk_bounded 5 tailscale "$BK_BND_OUT" tailscale status --json
+    if [ -s "$BK_BND_OUT" ]; then
         # The CLI prints indented JSON, "BackendState": "Running" with a space:
         # matched without one the state was always false. Peers are the keys
         # of the Peer map, one "nodekey:...": { line each; counting
         # TailscaleIPs took in the top-level list and Self's too.
-        echo "$ts_json" | grep -q '"BackendState": *"Running"' && tailscale_up_json=true || tailscale_up_json=false
-        tailscale_peers_json=$(echo "$ts_json" | grep -c '"nodekey:[0-9a-f]*": *{')
+        grep -q '"BackendState": *"Running"' "$BK_BND_OUT" && tailscale_up_json=true || tailscale_up_json=false
+        tailscale_peers_json=$(grep -c '"nodekey:[0-9a-f]*": *{' "$BK_BND_OUT")
     fi
 fi
 
@@ -5349,20 +5371,21 @@ zerotier_networks_json="null"
 if command -v zerotier-cli >/dev/null 2>&1; then
     # `grep -c` answers 0 for empty input, so a daemon that is down looked
     # like "0 networks". The count is taken only when the CLI really replied.
-    _zt_out=$(zerotier-cli listnetworks 2>/dev/null) \
-        && zerotier_networks_json=$(printf '%s\n' "$_zt_out" | grep -c " OK ")
+    bk_bounded 5 zerotier "$BK_BND_OUT" zerotier-cli listnetworks
+    [ "$_bb_rc" = 0 ] && zerotier_networks_json=$(grep -c " OK " "$BK_BND_OUT")
 fi
 
 ups_status_json="null"
 ups_battery_json="null"
 if command -v upsc >/dev/null 2>&1; then
-    ups_name=$(upsc -l 2>/dev/null | head -1)
+    bk_bounded 5 upsc "$BK_BND_OUT" upsc -l
+    ups_name=""; read -r ups_name < "$BK_BND_OUT"
     if [ -n "$ups_name" ]; then
-        ups_data=$(upsc "$ups_name" 2>/dev/null)
-        ups_st=$(echo "$ups_data" | sed -n 's/^ups.status: //p' | head -1)
+        bk_bounded 5 upsc "$BK_BND_OUT" upsc "$ups_name"
+        ups_st=$(sed -n 's/^ups.status: //p' "$BK_BND_OUT" | head -1)
         # A whole percentage, as agent.py sends it: NUT reports "99.5", and
         # stripping every non-digit made that 995.
-        ups_bat=$(echo "$ups_data" | awk -F': ' '$1 == "battery.charge" && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { printf "%d", $2; exit }')
+        ups_bat=$(awk -F': ' '$1 == "battery.charge" && $2 ~ /^[0-9]+(\.[0-9]+)?$/ { printf "%d", $2; exit }' "$BK_BND_OUT")
         [ -n "$ups_st" ] && ups_status_json="\"$ups_st\""
         [ -n "$ups_bat" ] && ups_battery_json="$ups_bat"
     fi
@@ -5485,6 +5508,36 @@ if [ -n "$wan_l3_device" ] && command -v ping >/dev/null 2>&1; then
     fi
 fi
 
+# Does the LTE backup carry data? A modem can be registered with a SIM that is
+# ready and still pass nothing: an unpaid SIM, a wrong APN, a fault of the
+# operator. The same echo through its device every 15 minutes. One that is lost
+# is repeated in the next two runs, and only three in a row are a "false". The
+# server believes it only from a backup whose echo it has seen come back, some
+# operators drop pings.
+lte_internet="null"
+if [ -n "$_ul_ldev" ] && [ "$lte_up" = "true" ] && command -v ping >/dev/null 2>&1; then
+    BK_LTE_ECHO="$BK_PRIVATE_DIR/lte-echo.state"
+    _le_at=""; _le_dev=""; _le_ok=""; _le_lost=""
+    [ ! -r "$BK_LTE_ECHO" ] || read -r _le_at _le_dev _le_ok _le_lost < "$BK_LTE_ECHO"
+    case "$_le_at" in ''|*[!0-9]*) _le_dev="" ;; esac
+    case "$_le_ok" in true|false|null) ;; *) _le_dev="" ;; esac
+    case "$_le_lost" in [0-3]) ;; *) _le_dev="" ;; esac
+    [ "$_le_dev" = "$_ul_ldev" ] || { _le_at=0; _le_ok="null"; _le_lost=0; }
+    _le_age=$((now_ts - _le_at))
+    # 870: the run a quarter of an hour later may start a few seconds early.
+    if [ "$_le_age" -lt 0 ] || [ "$_le_age" -ge 870 ] || [ "$_le_lost" = 1 ] || [ "$_le_lost" = 2 ]; then
+        if ping -I "$_ul_ldev" -c 1 -W 2 -w 3 1.1.1.1 >/dev/null 2>&1 \
+            || ping -I "$_ul_ldev" -c 1 -W 2 -w 3 9.9.9.9 >/dev/null 2>&1; then
+            _le_ok="true"; _le_lost=0
+        else
+            [ "$_le_lost" -ge 3 ] || _le_lost=$((_le_lost + 1))
+            [ "$_le_lost" -lt 3 ] || _le_ok="false"
+        fi
+        echo "$now_ts $_ul_ldev $_le_ok $_le_lost" > "$BK_LTE_ECHO" 2>/dev/null || true
+    fi
+    lte_internet=$_le_ok
+fi
+
 # The WAN link rate and the port it belongs to were walked in section 4c
 # (WAN 3.1.1). What stood here read `speed` off the first name it could
 # guess from uci - on the PPPoE-over-VLAN line of this router that was the
@@ -5502,7 +5555,9 @@ if command -v pidof >/dev/null 2>&1; then
         *[!0-9\ $BK_TAB$BK_NL]*) openvpn_tunnels=$(echo "$ovpn_pids" | wc -w | tr -d '[:space:]') ;;
         *) openvpn_tunnels=0; for _p in $ovpn_pids; do openvpn_tunnels=$((openvpn_tunnels + 1)); done ;;
     esac
-    [ -z "$openvpn_tunnels" ] && openvpn_tunnels=0
+    # Without OpenVPN there is nothing to count, and that is not a zero.
+    [ "$openvpn_tunnels" != 0 ] || command -v openvpn >/dev/null 2>&1 || openvpn_tunnels="null"
+    [ -z "$openvpn_tunnels" ] && openvpn_tunnels="null"
 fi
 
 # USB: pocitaji se jen skutecna ZARIZENI - polozky s ':' jsou rozhrani
@@ -5737,24 +5792,49 @@ have_hapd=0; command -v hostapd_cli >/dev/null 2>&1 && have_hapd=1
 have_iw=0; command -v iw >/dev/null 2>&1 && have_iw=1
 wifi_list=""
 for _n in "$BK_SYS"/class/net/*; do [ -e "$_n/phy80211" ] && wifi_list="$wifi_list ${_n##*/}"; done
-[ -z "$wifi_list" ] && command -v iwinfo >/dev/null 2>&1 && wifi_list=$(iwinfo 2>/dev/null | awk '/^[a-z0-9]/ {print $1}')
+if [ -z "$wifi_list" ] && command -v iwinfo >/dev/null 2>&1; then
+    bk_bounded 5 wifi "$BK_BND_OUT" iwinfo
+    wifi_list=$(awk '/^[a-z0-9]/ {print $1}' "$BK_BND_OUT")
+    [ "$_bb_rc" -lt 124 ] || wifi_radios_json="null"
+fi
+# One question about the radio $r, with a limit (C1). A driver that is stuck
+# used to hold the whole run. A radio that did not answer is asked no more in
+# this run, or each of its questions would wait out the limit.
+bk_wifi_ask() { # FILE CMD [ARG...]
+    _wa_out=$1; shift
+    : > "$_wa_out"
+    [ "$_wifi_ok" = 1 ] || return 0
+    bk_bounded 4 "wifi:$r" "$_wa_out" "$@"
+    case "$_bb_rc" in 124|125) _wifi_ok=0; _wifi_silent=1 ;; esac
+}
+_wifi_silent=0
 if [ -n "$wifi_list" ] && command -v iwinfo >/dev/null 2>&1; then
     rm -f "$WIFI_SURVEY_STATE.new"
     # busybox awk dies on a missing input FILE argument; `getline < prev` on a
     # missing file is harmless, but the file is cheap to guarantee.
     : >> "$WIFI_SURVEY_STATE"
-    _wifi_n=0
-    _wifi_out=$(for r in $wifi_list; do
+    # Every answer has a file of its own, and the awk below reads them in the
+    # order of the list. They hold the addresses of the clients, so they go
+    # when it is done.
+    _wf="$BK_PRIVATE_DIR/wifi"; _wf_list=""; _wifi_n=0
+    printf '@@STA\n' > "$_wf.sta"; printf '@@SURVEY\n' > "$_wf.survey"; printf '@@CAPS\n' > "$_wf.caps"
+    for r in $wifi_list; do
         case "$r" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
         _wifi_n=$((_wifi_n + 1)); [ "$_wifi_n" -gt 16 ] && break
-        src=none; sta=""
+        _wo="$_wf.$_wifi_n"; _wifi_ok=1; src=none; : > "$_wo.sta"
         # Selected by EXIT STATUS, not by non-empty output: with nobody connected hostapd_cli prints nothing and
         # exits 0 (hostapd_cli.c: STA-FIRST answers FAIL -> all_sta returns, main returns 0); a socket it cannot
         # open exits 255. An empty answer is a MEASURED zero - it must not fall through to ubus.
-        if [ "$have_hapd" = 1 ] && sta=$(hostapd_cli -i "$r" all_sta 2>/dev/null); then src=hostapd_cli
-        elif sta=$(ubus call "hostapd.$r" get_clients 2>/dev/null) && [ -n "$sta" ]; then src=ubus
-        else sta=""; fi
-        sv=""; [ "$have_iw" = 1 ] && sv=$(iw dev "$r" survey dump 2>/dev/null)
+        if [ "$have_hapd" = 1 ]; then
+            bk_wifi_ask "$_wo.sta" hostapd_cli -i "$r" all_sta
+            [ "$_bb_rc" != 0 ] || src=hostapd_cli
+        fi
+        if [ "$src" = none ] && [ "$_wifi_ok" = 1 ]; then
+            bk_wifi_ask "$_wo.sta" ubus call "hostapd.$r" get_clients
+            if [ "$_bb_rc" = 0 ] && [ -s "$_wo.sta" ]; then src=ubus; else : > "$_wo.sta"; fi
+        fi
+        : > "$_wo.survey"
+        [ "$have_iw" = 0 ] || bk_wifi_ask "$_wo.survey" iw dev "$r" survey dump
         # Card facts change only with the hardware: once a day, like the package list.
         # The refresh time sits in wifi-caps.<radio>.ts: `date -r` was a fork
         # per radio every minute only to learn the cache's age. A cache
@@ -5765,30 +5845,31 @@ if [ -n "$wifi_list" ] && command -v iwinfo >/dev/null 2>&1; then
         if [ $((now_ts - _cm)) -ge "$HEAVY_OP_INTERVAL_SEC" ]; then
             # The cache is kept only when it is not empty, so a failed call is
             # not frozen for 24 h as "this card knows no modes and no bands".
-            { iwinfo "$r" htmodelist; iwinfo "$r" freqlist; } > "$_cf.tmp" 2>/dev/null
-            if [ -s "$_cf.tmp" ]; then mv "$_cf.tmp" "$_cf"; echo "$now_ts" > "$_cf.ts"; else rm -f "$_cf.tmp"; fi
+            bk_wifi_ask "$_cf.tmp" iwinfo "$r" htmodelist
+            bk_wifi_ask "$_wo.freq" iwinfo "$r" freqlist
+            cat "$_wo.freq" >> "$_cf.tmp"
+            if [ "$_wifi_ok" = 1 ] && [ -s "$_cf.tmp" ]; then mv "$_cf.tmp" "$_cf"; echo "$now_ts" > "$_cf.ts"; else rm -f "$_cf.tmp"; fi
         fi
-        printf '@@RADIO %s %s %s\n' "$r" "$src" "$have_iw"
+        printf '@@RADIO %s %s %s\n' "$r" "$src" "$have_iw" > "$_wo.head"
         # A command whose first letter is an s would be a scan, which takes the radio off its channel: never one of those two.
-        iwinfo "$r" info 2>/dev/null
-        iwinfo "$r" assoclist 2>/dev/null
-        printf '@@STA\n%s\n@@SURVEY\n%s\n@@CAPS\n' "$sta" "$sv"
-        # A builtin copy instead of a cat per radio, byte for byte: a last
-        # line without its newline stays without one.
-        if [ -r "$_cf" ]; then
-            _cl=""
-            while IFS= read -r _cl; do printf '%s\n' "$_cl"; _cl=""; done < "$_cf"
-            [ -n "$_cl" ] && printf '%s' "$_cl"
-        fi
-    done | awk -v prev="$WIFI_SURVEY_STATE" -v nstate="$WIFI_SURVEY_STATE.new" -v now="$now_ts" "$BK_WIFI_AWK")
+        bk_wifi_ask "$_wo.info" iwinfo "$r" info
+        bk_wifi_ask "$_wo.assoc" iwinfo "$r" assoclist
+        _wf_list="$_wf_list $_wo.head $_wo.info $_wo.assoc $_wf.sta $_wo.sta $_wf.survey $_wo.survey $_wf.caps"
+        [ ! -r "$_cf" ] || _wf_list="$_wf_list $_cf"
+    done
+    # shellcheck disable=SC2086 # a list of files, none of them with a space
+    [ -z "$_wf_list" ] || _wifi_out=$(awk -v prev="$WIFI_SURVEY_STATE" -v nstate="$WIFI_SURVEY_STATE.new" -v now="$now_ts" "$BK_WIFI_AWK" $_wf_list)
+    rm -f "$_wf".*
     # Shortest suffix (%#*): cut at the LAST '#'. An SSID such as "Domov #5 GHz"
     # contains '#', and %%#* would cut the JSON there and send a broken payload.
     wifi_radios_json=${_wifi_out%#*}
     wifi_clients_count=${_wifi_out##*#}
     case "$wifi_clients_count" in ''|*[!0-9]*) wifi_clients_count="null" ;; esac
+    # The sum of the radios that did answer is not the number of clients.
+    [ "$_wifi_silent" = 0 ] || wifi_clients_count="null"
     if [ -f "$WIFI_SURVEY_STATE.new" ]; then mv "$WIFI_SURVEY_STATE.new" "$WIFI_SURVEY_STATE"; else rm -f "$WIFI_SURVEY_STATE"; fi
 fi
-[ -z "$wifi_radios_json" ] && wifi_radios_json="[]"
+[ -z "$wifi_radios_json" ] && wifi_radios_json="null"
 
 # --- agent_tools: co tenhle router vubec umi zmerit ---------------------------
 #
@@ -6133,9 +6214,9 @@ else
                 # to je odpoved.
                 if [ -n "$(ls /sys/class/ieee80211 2>/dev/null)" ]; then
                     _active_ok=1
-                elif [ ! -d /sys/class/ieee80211 ] && command -v iwinfo >/dev/null 2>&1 \
-                     && [ -n "$(iwinfo 2>/dev/null | awk '/^[a-z0-9]/ {print $1; exit}')" ]; then
-                    # Starsi jadra bez toho adresare - pak se ptame iwinfo.
+                elif [ ! -d /sys/class/ieee80211 ] && [ -n "$wifi_list" ]; then
+                    # Older kernels without that directory: the list of radios
+                    # was asked for above.
                     _active_ok=1
                 else
                     # Zadne radio = sluzba se nehlasi vubec. Hlasit "Wi-Fi AP
@@ -6209,13 +6290,13 @@ fi
 
 [ -z "$top_cpu_json" ] && top_cpu_json="[]"
 [ -z "$top_ram_json" ] && top_ram_json="[]"
-[ -z "$wifi_radios_json" ] && wifi_radios_json="[]"
+[ -z "$wifi_radios_json" ] && wifi_radios_json="null"
 [ -z "$storage_disks_json" ] && storage_disks_json="null"
 [ -z "$agent_tools_json" ] && agent_tools_json="null"
-[ -z "$interfaces_json" ] && interfaces_json="[]"
+[ -z "$interfaces_json" ] && interfaces_json="null"
 [ -z "$wireguard_peers_json" ] && wireguard_peers_json="[]"
 [ -z "$mwan3_policies_json" ] && mwan3_policies_json="[]"
-[ -z "$service_restarts_json" ] && service_restarts_json="[]"
+[ -z "$service_restarts_json" ] && service_restarts_json="null"
 [ -z "$mwan3_active_gw" ] && mwan3_active_gw="null"
 
 # Sanitace všech numerických proměnných
@@ -6459,6 +6540,7 @@ payload=$(cat <<EOF
   "sqm_ecn": $sqm_ecn,
   "lte_up": $lte_up,
   "lte_device": $_jv_lte_device,
+  "lte_internet": $lte_internet,
   "lte_uptime": $lte_uptime,
   "lte_ipv4": $_jv_lte_ipv4,
   "lte_rssi": $lte_rssi,
@@ -7452,4 +7534,4 @@ fi
 # download cut short, or a file of another version, stops there. It stays
 # the last line and changes together with AGENT_VERSION (the e2e harness
 # checks both).
-# bk-agent-end 0.1.16
+# bk-agent-end 0.1.17

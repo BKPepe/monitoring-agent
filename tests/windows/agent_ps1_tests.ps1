@@ -263,7 +263,7 @@ $srcSha = Get-Sha $AgentSrc
 $sb = New-Sandbox "dryrun"
 $r = Invoke-Agent $sb @("-DryRun")
 $j = Get-DryRunJson $r.Out
-$expectedKeys = "agent_key,agent_type,auto_update,boot_time,cloud_provider,cpu,cpu_steal,discovered_services,disk_io_read,disk_io_write,dns_latency_ms,fork_rate,hdd,heavy_op_interval_hours,hostname,inode_usage,iowait,kernel,load1,load15,load5,net,net_errors,os,ports,processes,ram,ram_available_mb,ram_free_mb,ram_total_mb,ram_used_mb,reboot_required,smart,swap,tailscale_peers,tailscale_up,temperature,timezone,top_cpu_processes,top_ram_processes,ts3_process,ups_battery_pct,ups_status,uptime,usb_devices,version,virtualization,zerotier_networks,zombie_count"
+$expectedKeys = "agent_key,agent_prev_cpu_ms,agent_run_ms,agent_time,agent_type,auto_update,boot_time,cloud_provider,cpu,cpu_steal,discovered_services,disk_io_read,disk_io_write,dns_latency_ms,filesystems,fork_rate,hdd,hostname,inode_usage,iowait,kernel,load1,load15,load5,net,net_errors,os,ports,processes,ram,ram_available_mb,ram_free_mb,ram_total_mb,ram_used_mb,reboot_required,smart,swap,tailscale_peers,tailscale_up,temperature,timezone,top_cpu_processes,top_ram_processes,ts3_process,ups_battery_pct,ups_status,uptime,usb_devices,version,virtualization,zerotier_networks,zombie_count"
 Check "dry run: exit 0 and JSON" ($r.Code -eq 0 -and $null -ne $j) "exit $($r.Code)"
 if ($j) {
     Check "dry run: agent_type powershell, version $SrcVersion" ($j.agent_type -eq "powershell" -and $j.version -eq $SrcVersion)
@@ -284,7 +284,7 @@ $sc = $null
 try { $sc = $r.Out.Trim() | ConvertFrom-Json } catch {}
 Check "self-check: exit 0, one JSON line" ($r.Code -eq 0 -and $null -ne $sc -and @($r.Out.Trim() -split "`n").Count -eq 1) "exit $($r.Code) out '$($r.Out)'"
 Check "self-check: agent_type + agent_version" ($sc.agent_type -eq "powershell" -and $sc.agent_version -eq $SrcVersion)
-Check "self-check: payload_keys 49" ($sc.payload_keys -eq 49)
+Check "self-check: payload_keys 52" ($sc.payload_keys -eq 52)
 Check "self-check: key never printed" ($r.Out -notmatch [regex]::Escape($Key))
 Check "self-check: nothing sent" ((Get-Posts).Count -eq 0)
 Check "self-check: no file written next to the agent" (@(Get-ChildItem $sb -File | Where-Object { $_.Name -notin @("agent.ps1", "agent.cfg") }).Count -eq 0) ((Get-ChildItem $sb -File).Name -join ",")
@@ -297,10 +297,39 @@ Check "self-check without BK_UPDATE_SELFCHECK: nothing sent, no log" ((Get-Posts
 # Two runs in one sandbox: the second has the first's CPU times to compare
 # with. Under pwsh 7 the ids came back as Int64 and never matched (R245).
 $sb = New-Sandbox "topcpu"
-$null = Invoke-Agent $sb @("-DryRun")
+$r1 = Invoke-Agent $sb @("-DryRun")
 $burn = [System.Diagnostics.Stopwatch]::StartNew(); while ($burn.ElapsedMilliseconds -lt 1500) { $null = [math]::Sqrt(2) }
 $j2 = Get-DryRunJson (Invoke-Agent $sb @("-DryRun")).Out
 Check "top CPU: the second run ranks processes" (@($j2.top_cpu_processes).Count -gt 0) ($j2.top_cpu_processes | ConvertTo-Json -Compress)
+Check "own run: how long, what the one before cost, what time it is" ($j2.agent_run_ms -gt 0 -and $j2.agent_prev_cpu_ms -gt 0 -and $j2.agent_time -gt (Now) - 60 -and $j2.agent_time -le (Now) + 60) "$($j2.agent_run_ms) $($j2.agent_prev_cpu_ms) $($j2.agent_time)"
+# The first run has nothing to compare with. Unknown is null, not an empty list.
+$first = Get-DryRunJson $r1.Out
+Check "top CPU: the first run says null, and null for the run before" ($r1.Out -match '"top_cpu_processes":\s*null' -and $null -eq $first.agent_prev_cpu_ms)
+Check "top lists: both name the memory" (@($j2.top_ram_processes).Count -gt 0 -and @(@($j2.top_cpu_processes) + @($j2.top_ram_processes) | Where-Object { -not ($_.ram_mb -gt 0) }).Count -eq 0) ("$($j2.top_cpu_processes | ConvertTo-Json -Compress) $($j2.top_ram_processes | ConvertTo-Json -Compress)")
+
+# What Windows would answer: two disks, a UDP port, and a Tailscale that hangs.
+$sb = New-Sandbox "machine"
+Set-Content (Join-Path $sb "tailscale.exe") "#!/bin/sh`nexec sleep 60"
+chmod +x (Join-Path $sb "tailscale.exe")
+Set-Content (Join-Path $sb "machine.ps1") @'
+$env:PATH = "$PSScriptRoot$([IO.Path]::PathSeparator)$env:PATH"
+$env:SystemDrive = "C:"
+function Get-CimInstance { param($ClassName, $Filter, $ErrorAction)
+    if ($ClassName -ne "Win32_LogicalDisk") { throw "no $ClassName" }
+    [pscustomobject]@{ DeviceID = "C:"; FileSystem = "NTFS"; Size = 1000GB; FreeSpace = 250GB }
+    [pscustomobject]@{ DeviceID = "D:"; FileSystem = "ReFS"; Size = 100GB; FreeSpace = 4GB }
+    [pscustomobject]@{ DeviceID = "E:"; FileSystem = $null; Size = $null; FreeSpace = $null }
+}
+function Get-NetTCPConnection { param($State, $ErrorAction) [pscustomobject]@{ LocalPort = 443 }; [pscustomobject]@{ LocalPort = 30033 } }
+function Get-NetUDPEndpoint { param($ErrorAction) [pscustomobject]@{ LocalPort = 9987 }; [pscustomobject]@{ LocalPort = 443 }; [pscustomobject]@{ LocalPort = 55555 } }
+& (Join-Path $PSScriptRoot "agent.ps1") -DryRun
+'@
+$watch = [System.Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-Agent $sb -Script "machine.ps1"
+$j = Get-DryRunJson $r.Out
+Check "disks: every local one, the system's is marked" ((@($j.filesystems | ForEach-Object { "$($_.mount) $($_.fstype) $($_.used_pct) $($_.system)" }) -join "|") -eq "C: NTFS 75 True|D: ReFS 96 False" -and $j.hdd -eq 75) ($j.filesystems | ConvertTo-Json -Compress)
+Check "ports: TCP and UDP, without those lent to clients" ((@($j.ports) -join ",") -eq "443,9987,30033") (@($j.ports) -join ",")
+Check "a Tailscale that hangs is unknown and holds the report five seconds" ($r.Out -match '"tailscale_up":\s*null' -and $watch.Elapsed.TotalSeconds -lt 40) "$($watch.Elapsed.TotalSeconds) s"
 
 # ------------------------------------------------------------ plain report ---
 Reset-MockLogs

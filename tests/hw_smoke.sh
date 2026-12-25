@@ -212,6 +212,7 @@ command -v sha256sum >/dev/null 2>&1 && echo "sum=sha256sum" || echo "sum=md5sum
 command -v hexdump >/dev/null 2>&1 && echo "hexdump=yes" || echo "hexdump=no"
 command -v mwan3 >/dev/null 2>&1 && echo "mwan3=yes" || echo "mwan3=no"
 pidof sentinel-proxy >/dev/null 2>&1 && echo "sentinel_proxy=running" || echo "sentinel_proxy=no"
+echo "root_fs=$(awk "\$2 == \"/\" { t = \$3 } END { print t }" /proc/mounts)"
 if [ -e /proc/net/stat/nf_conntrack ]; then echo "nf_stat=present"
 elif [ -e /proc/sys/net/netfilter/nf_conntrack_count ]; then
     echo "nf_stat=absent: nf_conntrack is loaded, the kernel has no CONFIG_NF_CONNTRACK_PROCFS"
@@ -236,6 +237,10 @@ sum=$(fact sum)
 nf_stat=$(fact nf_stat)
 echo "hw_smoke: /proc/net/stat/nf_conntrack on $target: ${nf_stat:-no answer}"
 printf '%s\n' "$nf_stat" > "$local_dir/nf_stat.txt"
+# A router started from RAM (initramfs) has no disk to list.
+root_fs=$(fact root_fs)
+echo "hw_smoke: the root of $target is on ${root_fs:-?}"
+printf '%s\n' "$root_fs" > "$local_dir/root_fs.txt"
 echo "hw_smoke: sentinel-proxy on $target: $(fact sentinel_proxy)"
 
 # The remote actions' HMAC (bk_hmac_sha256, cut out of the tested agent) on

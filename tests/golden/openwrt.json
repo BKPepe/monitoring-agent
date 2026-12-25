@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "openwrt",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "heavy_op_interval_hours": 24,
   "os": "TurrisOS 7.2.3",
   "cpu": 52.4,
@@ -773,7 +773,8 @@
       "total_kb": 117219800,
       "used_kb": 21099564,
       "avail_kb": 95412180,
-      "used_pct": 19
+      "used_pct": 19,
+      "ro": false
     },
     {
       "mount": "/srv",
@@ -782,16 +783,18 @@
       "total_kb": 117219800,
       "used_kb": 21099564,
       "avail_kb": 95412180,
-      "used_pct": 19
+      "used_pct": 19,
+      "ro": true
     },
     {
-      "mount": "/mnt/usb",
+      "mount": "/mnt/usb #1 \"disk\"",
       "device": "/dev/sdb1",
       "fstype": "ext4",
       "total_kb": 976284628,
       "used_kb": 512000000,
       "avail_kb": 464284628,
-      "used_pct": 53
+      "used_pct": 53,
+      "ro": true
     }
   ],
   "disk_devices": [
@@ -871,7 +874,7 @@
   "net_ipv6_kbps": 0.0,
   "hdd": 7,
   "disk_io_write": null,
-  "btrfs_errors": null,
+  "btrfs_errors": 3,
   "load1": 23.23,
   "load5": 19.96,
   "load15": 11.78,
@@ -909,6 +912,7 @@
   "sqm_ecn": null,
   "lte_up": true,
   "lte_device": "lo",
+  "lte_internet": true,
   "lte_uptime": 700,
   "lte_ipv4": "192.0.2.4",
   "lte_rssi": -61,

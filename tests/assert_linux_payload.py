@@ -28,6 +28,10 @@ for kind in ("sh", "py"):
     check(f"{kind}: only what the server's own settings list is offered for a restart",
           "restart_services" in r1 and r1["restart_services"] is None
           and r2["restart_services"] == [{"name": "teamspeak", "state": "active"}, {"name": "nginx", "state": "missing"}])
+    check(f"{kind}: how the disks are mounted", r2["filesystems"] is not None and all(isinstance(fs["ro"], bool) for fs in r2["filesystems"]))
+    check(f"{kind}: without systemd nothing is known of its units", "failed_units" in r2 and r2["failed_units"] is None)
+    check(f"{kind}: the run itself: how long, what the one before cost, what time it is",
+          r1["agent_prev_cpu_ms"] is None and r2["agent_prev_cpu_ms"] > 0 and r2["agent_run_ms"] > 0 and abs(r2["agent_time"] - r2["boot_time"] - r2["uptime"]) < 60)
     # The image comes without package lists and without systemd, and apt
     # answers "nothing to do" there: that is not zero updates.
     check(f"{kind}: without package lists nothing is known of the updates",
@@ -102,7 +106,7 @@ check(f"sh: the busy `yes` tops the CPU ranking as a share of {ncpu} cores",
 pytop = json.load(open(f"{out}/py2.json"))["top_cpu_processes"]
 check(f"py: the busy `yes` tops the CPU ranking as a share of {ncpu} cores",
       bool(pytop) and pytop[0]["name"] == "yes" and 50 / ncpu <= pytop[0]["cpu"] <= 100 / ncpu + 5)
-check("sh: the first run has no CPU ranking to compare with", json.load(open(f"{out}/sh1.json"))["top_cpu_processes"] == [])
+check("sh: the first run has no CPU ranking to compare with, null and not empty", json.load(open(f"{out}/sh1.json"))["top_cpu_processes"] is None)
 check("sh: top entries carry both cpu and ram_mb", all("cpu" in p and "ram_mb" in p for p in top))
 print(f"{'all passed' if not failed else str(len(failed)) + ' failed'}")
 sys.exit(1 if failed else 0)

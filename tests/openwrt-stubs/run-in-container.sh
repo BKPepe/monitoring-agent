@@ -68,6 +68,15 @@ OUT=/work/out
 PRIV=/var/run/status-agent-openwrt
 sh /work/stubs/mkroot.sh /tmp/fakeroot > /dev/null
 sh /work/stubs/mkroot.sh /tmp/fakeroot-emmc emmc > /dev/null
+# /srv went read-only, and so did the USB disk after a fault: ext4 on a new
+# kernel says rw and adds emergency_ro. / is mounted twice, the later line is
+# the one in use.
+cat > /tmp/fakeroot/proc/mounts <<'EOF_MOUNTS'
+/dev/sda1 / btrfs ro,noatime 0 0
+/dev/sda1 / btrfs rw,noatime,ssd 0 0
+/dev/sda1 /srv btrfs ro,noatime 0 0
+/dev/sdb1 /mnt/usb\040#1\040"disk" ext4 rw,relatime,errors=remount-ro,emergency_ro 0 0
+EOF_MOUNTS
 export STATUS_TEST_ROOT=/tmp/fakeroot
 # The stubs first: a wrong stub makes every parser check on it wrong too.
 sh /work/stubs/selftest.sh
@@ -423,6 +432,36 @@ cp /tmp/upl-save/uptime /tmp/fakeroot/proc/uptime
 for _d in eth0 eth3; do for _k in rx_bytes tx_bytes; do
     cp "/tmp/upl-save/$_d.$_k" "/tmp/fakeroot/sys/class/net/$_d/statistics/$_k"
 done; done
+
+# --- wecho1..wecho7: does the LTE backup carry data ---------------------------
+#   wecho1  nothing known yet: one echo through the modem's device, it answers
+#   wecho2  the next run asks nothing and says what it knows
+#   wecho3  a quarter of an hour later the echo is lost: not a verdict yet
+#   wecho4  the next run asks again, lost
+#   wecho5  the third one in a row is "false"
+#   wecho6  asked again only after another quarter of an hour
+#   wecho7  and it answers again
+wecho() { # NAME [VAR=VALUE...]
+    _we=$1; shift
+    echo "# $_we" >> $OUT/ping_calls.log
+    pl "$_we"
+    env "$@" sh agent_openwrt.sh --dry-run > "$OUT/$_we.json" 2> "$OUT/$_we.err"
+    echo "# end" >> $OUT/ping_calls.log
+}
+wecho_later() { # the state is a quarter of an hour old
+    read -r _ws_at _ws_rest < "$PRIV/lte-echo.state"
+    echo "$((_ws_at - 900)) $_ws_rest" > "$PRIV/lte-echo.state"
+}
+fresh
+wecho wecho1
+wecho wecho2
+wecho_later
+wecho wecho3 BK_STUB_PING_LOST=lo
+wecho wecho4 BK_STUB_PING_LOST=lo
+wecho wecho5 BK_STUB_PING_LOST=lo
+wecho wecho6 BK_STUB_PING_LOST=lo
+wecho_later
+wecho wecho7
 
 # --- wpath1..wpath8: the path the packets take (WAN 3.1.5) -------------------
 # Every run starts on an empty private directory, because the answer is cached
@@ -1174,6 +1213,22 @@ for _p in /proc/[0-9]*; do
     case "$_pc" in sleep30) kill -9 "${_p#/proc/}" 2>/dev/null ;; esac
 done
 rm -rf /tmp/hangbin /tmp/okbin
+fresh
+
+# --- wbnd11..wbnd13: a radio, Tailscale and netifd (C1, 0.1.17) ----------------
+#   wbnd11  the driver of phy0-ap0 is stuck, so is tailscale, and netifd gives
+#           ubus no answer: the other radios are there, this one with
+#           only what hostapd said of it, and nobody knows how many clients there are
+#   wbnd12  the next run asks neither of the two that were killed
+#   wbnd13  and the one after does. No file with the clients' addresses stays.
+echo "# wbnd11" >> $OUT/iwinfo_calls.log
+bnd wbnd11 BK_STUB_HANG="radio tailscale netifd"
+echo "# wbnd12" >> $OUT/iwinfo_calls.log
+bnd wbnd12 BK_STUB_HANG="radio tailscale"
+echo "# wbnd13" >> $OUT/iwinfo_calls.log
+bnd wbnd13
+echo "# end" >> $OUT/iwinfo_calls.log
+ls -A "$PRIV" > $OUT/wbnd13_priv.txt
 fresh
 
 # --- wbndl: bk_bounded itself, lifted from the agent (C1) ----------------------

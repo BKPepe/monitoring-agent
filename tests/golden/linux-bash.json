@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "bash",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "os": "Debian GNU/Linux 12 (bookworm)",
   "cpu": 96.3,
   "cpu_steal": 0.0,
@@ -29,18 +29,20 @@
       "device": "/run/host_mark/private",
       "fstype": "fakeowner",
       "total_kb": 482797652,
-      "used_kb": 448757652,
-      "avail_kb": 34040000,
-      "used_pct": 93
+      "used_kb": 465162624,
+      "avail_kb": 17635028,
+      "used_pct": 97,
+      "ro": false
     },
     {
       "mount": "/etc/hosts",
       "device": "/dev/vda1",
       "fstype": "ext4",
       "total_kb": 474095688,
-      "used_kb": 33130164,
-      "avail_kb": 416809316,
-      "used_pct": 8
+      "used_kb": 56313740,
+      "avail_kb": 393625740,
+      "used_pct": 13,
+      "ro": false
     }
   ],
   "top_io_processes": [
@@ -132,6 +134,7 @@
       "state": "missing"
     }
   ],
+  "failed_units": null,
   "cloud_provider": null,
   "tcp_retrans": 0,
   "conntrack_count": 0,
@@ -161,5 +164,8 @@
         "process"
       ]
     }
-  ]
+  ],
+  "agent_run_ms": 110,
+  "agent_prev_cpu_ms": 170,
+  "agent_time": 1790000000
 }

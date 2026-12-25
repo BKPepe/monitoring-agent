@@ -23,7 +23,7 @@ const COLO = {
   BCN:['Barcelona','ES'],BEG:['Belgrade','RS'],BER:['Berlin','DE'],
   BKK:['Bangkok','TH'],BOM:['Mumbai','IN'],BRU:['Brussels','BE'],
   BUH:['Bucharest','RO'],CDG:['Paris','FR'],CWB:['Curitiba','BR'],
-  DEL:['New Delhi','IN'],DFW:['Dallas','US'],DUB:['Dublin','IE'],
+  DEL:['New Delhi','IN'],DEN:['Denver','US'],DFW:['Dallas','US'],DUB:['Dublin','IE'],
   DUS:['Düsseldorf','DE'],EWR:['Newark','US'],EZE:['Buenos Aires','AR'],
   FCO:['Rome','IT'],FRA:['Frankfurt','DE'],GIG:['Rio de Janeiro','BR'],
   GRU:['São Paulo','BR'],HAM:['Hamburg','DE'],HKG:['Hong Kong','HK'],

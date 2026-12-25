@@ -120,6 +120,53 @@ class Processes(AgentTestCase):
                 self.assertIsNone(self.agent.get_running_processes())
                 self.assertIsNone(self.agent.get_process_snapshot()[0])
 
+    def made_up_proc(self, table):
+        """os.listdir and open over {pid: (name, state, ticks, rss kB)}."""
+        files = {}
+        for pid, (name, state, ticks, rss) in table.items():
+            files[f"/proc/{pid}/stat"] = b"%d (%s) %s 1 1 1 0 -1 0 0 0 0 0 %d 0 0 0 20 0 1 0 5\n" % (pid, name, state, ticks)
+            files[f"/proc/{pid}/status"] = b"Name:\t%s\nVmRSS:\t%d kB\n" % (name, rss)
+        real_open, real_listdir = open, os.listdir
+
+        def fake_open(name, mode="r", *args, **kw):
+            if not str(name).startswith("/proc/"):
+                return real_open(name, mode, *args, **kw)
+            if str(name) not in files:
+                raise FileNotFoundError(name)
+            return io.TextIOWrapper(io.BytesIO(files[str(name)]), encoding="utf-8", errors=kw.get("errors"))
+
+        return (unittest.mock.patch("builtins.open", fake_open),
+                unittest.mock.patch("os.listdir", lambda d=".": [str(p) for p in table] if d == "/proc" else real_listdir(d)))
+
+    # A dead nginx read as a running one. And a name that is no UTF-8 ended the
+    # list there, so everything after it read as missing.
+    def test_a_dead_process_does_not_run_and_an_odd_name_ends_nothing(self):
+        files, listing = self.made_up_proc({1: (b"init", b"S", 1, 900), 7: (b"caf\xe9 (x) S", b"S", 1, 10),
+                                            8: (b"nginx", b"Z", 1, 0), 9: (b"sshd", b"S", 1, 10)})
+        with files, listing:
+            self.assertEqual(self.agent.get_running_processes(), ["caf\ufffd (x) S", "init", "nginx <defunct>", "sshd"])
+
+    def test_the_rankings_are_null_until_there_is_something_to_compare(self):
+        with unittest.mock.patch.object(self.agent, "STATE_DIR", self.dir), \
+                unittest.mock.patch.object(self.agent, "_boot_id", return_value="b"), \
+                unittest.mock.patch("os.cpu_count", return_value=1), \
+                unittest.mock.patch("os.sysconf", return_value=100), \
+                unittest.mock.patch("time.monotonic", side_effect=[100.0, 110.0, 110.0, 110.0]):
+            files, listing = self.made_up_proc({1: (b"init", b"S", 50, 2048), 9: (b"busy", b"R", 0, 1024)})
+            with files, listing:
+                self.assertEqual(self.agent.get_process_snapshot(), (0, None, [
+                    {"name": "init", "cpu": None, "ram_mb": 2.0}, {"name": "busy", "cpu": None, "ram_mb": 1.0}]))
+            files, listing = self.made_up_proc({1: (b"init", b"S", 50, 2048), 9: (b"busy", b"R", 500, 1024)})
+            with files, listing:
+                self.assertEqual(self.agent.get_process_snapshot(), (0, [{"name": "busy", "cpu": 50.0, "ram_mb": 1.0}], [
+                    {"name": "init", "cpu": 0.0, "ram_mb": 2.0}, {"name": "busy", "cpu": 50.0, "ram_mb": 1.0}]))
+
+    def test_openvpn_is_counted_only_where_it_is(self):
+        for pids, installed, want in (("12 34\n", None, 2), ("", "/usr/sbin/openvpn", 0), ("", None, None)):
+            with unittest.mock.patch("subprocess.run", return_value=types.SimpleNamespace(stdout=pids)), \
+                    unittest.mock.patch("shutil.which", return_value=installed):
+                self.assertEqual(self.agent.get_openvpn_tunnels(), want)
+
     def test_ports_nobody_read_are_null(self):
         head = "  sl  local_address rem_address   st\n"
         listens = head + "   0: 00000000:01BB 00000000:0000 0A 00000000:00000000\n   1: 0100007F:0016 0200007F:9C40 01\n"
@@ -878,6 +925,75 @@ class SelfcheckGate(unittest.TestCase):
         payload = json.loads(proc.stdout)["payload"]
         self.assertEqual((payload["smart"], payload["updates"]), ("OK (kept)", block))
         self.assertEqual(files, ["agent.py"] + sorted(kept))
+
+
+class Machine(AgentTestCase):
+    """The disks and the failed units."""
+
+    MOUNTS = """22 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw,errors=remount-ro
+30 22 0:25 / /run rw - tmpfs tmpfs rw
+31 22 254:16 / /srv/my\\040data ro,noatime - xfs /dev/vdb rw
+32 22 254:16 /sub /srv/my\\040data/sub rw - xfs /dev/vdb rw
+33 22 0:50 / /mnt/nas rw - nfs4 nas:/ rw
+34 22 7:1 / /snap/core/1 ro - ext4 /dev/loop1 ro
+35 22 254:32 / /var/lib/db rw,relatime - ext4 /dev/vdc rw,errors=remount-ro,emergency_ro
+nonsense
+"""
+
+    def disks(self, mounts, **settings):
+        st = types.SimpleNamespace(f_frsize=4096, f_blocks=1000, f_bfree=400, f_bavail=350)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mountinfo")
+            with open(path, "w") as f:
+                f.write(mounts)
+            with unittest.mock.patch.multiple(self.agent, MOUNTINFO=path, **settings), unittest.mock.patch.object(self.agent.os, "statvfs", return_value=st) as asked:
+                found = self.agent.get_filesystems()
+        return found, [call.args[0] for call in asked.call_args_list]
+
+    def test_disks(self):
+        found, asked = self.disks(self.MOUNTS, DOCKER_MODE=False)
+        self.assertEqual([(d["mount"], d["device"], d["fstype"], d["ro"]) for d in found],
+                         [("/", "/dev/vda1", "ext4", False), ("/srv/my data", "/dev/vdb", "xfs", True), ("/var/lib/db", "/dev/vdc", "ext4", True)])
+        self.assertEqual({k: found[0][k] for k in ("total_kb", "used_kb", "avail_kb", "used_pct")},
+                         {"total_kb": 4000, "used_kb": 2400, "avail_kb": 1400, "used_pct": 64})
+        self.assertNotIn("/mnt/nas", asked, "a network disk that is gone would hold the agent")
+
+    def test_disks_in_docker_are_those_of_the_host(self):
+        with tempfile.TemporaryDirectory() as host:
+            mounts = (f"1 0 0:9 / / rw - overlay overlay rw\n2 1 254:1 /etc/hosts /etc/hosts rw - ext4 /dev/vda1 rw\n"
+                      f"3 1 254:1 / {host} ro - ext4 /dev/vda1 rw\n4 3 254:16 / {host}/srv ro - xfs /dev/vdb ro\n"
+                      f"5 3 254:32 / {host}/var/db ro - ext4 /dev/vdc rw,emergency_ro\n")
+            found, asked = self.disks(mounts, DOCKER_MODE=True, HOST_ROOT=host)
+            self.assertEqual([(d["mount"], d["ro"]) for d in found], [("/", False), ("/srv", True), ("/var/db", True)])
+            self.assertEqual(asked, [host, f"{host}/srv", f"{host}/var/db"])
+        self.assertIsNone(self.disks(self.MOUNTS, DOCKER_MODE=True, HOST_ROOT="/no/such")[0])
+
+    def test_disks_nobody_read(self):
+        with unittest.mock.patch.multiple(self.agent, MOUNTINFO="/no/such", DOCKER_MODE=False):
+            self.assertIsNone(self.agent.get_filesystems())
+
+    def units(self, rc, out, **settings):
+        with tempfile.TemporaryDirectory() as systemd, unittest.mock.patch.object(self.agent, "_ask", return_value=(rc, out)), \
+                unittest.mock.patch.multiple(self.agent, **{"SYSTEMD_DIR": systemd, "DOCKER_MODE": False, "IGNORE_UNITS": "", **settings}):
+            return self.agent.get_failed_units()
+
+    def test_failed_units(self):
+        listed = "\u25cf a.service loaded failed failed A\nmnt-my\\x2ddisk.mount loaded failed failed B\nc.timer x\n"
+        self.assertEqual(self.units(0, listed, IGNORE_UNITS="a, c.timer"), {"total": 1, "units": ["mnt-my\\x2ddisk.mount"]})
+        self.assertEqual(self.units(0, ""), {"total": 0, "units": []})
+        many = self.units(0, "".join(f"u{i}.service x\n" for i in range(25)))
+        self.assertEqual((many["total"], len(many["units"])), (25, 20))
+        for unknown in (self.units(1, ""), self.units(0, "", SYSTEMD_DIR="/no/such"), self.units(0, "", DOCKER_MODE=True)):
+            self.assertIsNone(unknown)
+
+    def test_what_the_run_before_cost(self):
+        with unittest.mock.patch.object(self.agent, "RUN_STATE_FILE", os.path.join(self.dir, "run.json")), \
+                unittest.mock.patch.object(self.agent, "_boot_id", return_value="b") as boot, \
+                unittest.mock.patch.object(self.agent.os, "times", side_effect=[(1.0, .5, .25, .25, 9), (3.0, 0, 0, 0, 9), (1.0, 0, 0, 0, 9)]):
+            self.assertIsNone(self.agent.get_prev_cpu_ms())
+            self.assertEqual(self.agent.get_prev_cpu_ms(), 2000)
+            boot.return_value = "another"
+            self.assertIsNone(self.agent.get_prev_cpu_ms(), "a run before the restart says nothing")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "python",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "heavy_op_interval_hours": 24,
   "os": "Debian GNU/Linux 12 (bookworm)",
   "cpu": 97.1,
@@ -10,6 +10,28 @@
   "ram": 28.5,
   "swap": 0.3,
   "hdd": 12.1,
+  "filesystems": [
+    {
+      "mount": "/etc/hosts",
+      "device": "/dev/vda1",
+      "fstype": "ext4",
+      "total_kb": 474095688,
+      "used_kb": 56313740,
+      "avail_kb": 393625740,
+      "used_pct": 13,
+      "ro": false
+    },
+    {
+      "mount": "/work",
+      "device": "/run/host_mark/private",
+      "fstype": "fakeowner",
+      "total_kb": 482797652,
+      "used_kb": 465162704,
+      "avail_kb": 17634948,
+      "used_pct": 97,
+      "ro": false
+    }
+  ],
   "inode_usage": 1.9,
   "load1": 24.18,
   "load5": 23.85,
@@ -50,14 +72,17 @@
   "top_ram_processes": [
     {
       "name": "python3",
-      "ram_mb": 8.8
+      "cpu": 0.0,
+      "ram_mb": 9.1
     },
     {
       "name": "bash",
-      "ram_mb": 2.6
+      "cpu": 0.0,
+      "ram_mb": 2.7
     },
     {
       "name": "yes",
+      "cpu": 12.5,
       "ram_mb": 0.9
     }
   ],
@@ -82,6 +107,7 @@
       "state": "missing"
     }
   ],
+  "failed_units": null,
   "cloud_provider": null,
   "virtualization": null,
   "ram_total_mb": 7936,
@@ -116,5 +142,8 @@
         "config"
       ]
     }
-  ]
+  ],
+  "agent_run_ms": 21,
+  "agent_prev_cpu_ms": 50,
+  "agent_time": 1790000000
 }
