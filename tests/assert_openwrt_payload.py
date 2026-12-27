@@ -143,6 +143,13 @@ wfw1, wfw2, wfw3, wfw4 = (payload(f"wfw{n}") for n in (1, 2, 3, 4))
 wclk2 = payload("wclk2")
 wts1, wdnsu = payload("wts1"), payload("wdnsu")
 wdnsm = payload("wdnsm")
+wres = {i: payload(f"wres{i}") for i in range(1, 15)}
+def res(i):
+    return wres[i]["dns_engine"], wres[i]["dns_encryption"], wres[i]["dns_servers"]
+RES_PLAIN = "Nešifrované DNS (UDP/53)"
+RES_PROVIDER = "192.0.2.53,192.0.2.54,2001:db8::53"
+RES_KNOT = "Knot Resolver (kresd)"
+RES_TLS = "203.0.113.53,203.0.113.54,2001:db8:1::53"
 wrss1, wrss2 = payload("wrss1"), payload("wrss2")
 # C1: the bounded calls (run-in-container.sh wbnd1..wbnd7).
 wbnd = {t: payload(t) for t in ("wbnd1", "wbnd2", "wbnd3", "wbnd4", "wbnd5", "wbnd6", "wbnd7",
@@ -446,7 +453,7 @@ checks = {
     "link roles: the WAN device is reported, the LTE rate is measured on the second run": d["wan_l3_device"] == "eth0" and d1["net_lte"] is None and isinstance(d["net_lte"], (int, float)),
     "no interfaces at all: no WAN device, no LTE rate": d3["wan_l3_device"] is None and d3["net_lte"] is None,
     "the log is trimmed on a router that has no stat applet": 0 < log_size <= 40000,
-    "version reported": d.get("version") == "0.1.17",
+    "version reported": d.get("version") == "0.1.18",
     # --- storage and SMART (CORE 2.3, 2.7; CORE e2e #22-#39, #44, #45) ---
     # CORE e2e #22
     "omnia: storage_disks has sda and no loop*, mtdblock*, zram* - and no mmcblk0; emmc is null":
@@ -897,6 +904,58 @@ checks = {
         and (wdnsm["dns_queries"], wdnsm["dns_cache_hits"], wdnsm["dns_cache_misses"]) == (428, 305, 120),
     "dns: with another resolver dnsmasq's counters are not sent - it only hands out DHCP there (R130)":
         (wdnsu["dns_queries"], wdnsu["dns_cache_hits"], wdnsu["dns_cache_misses"]) == (None, None, None),
+    "dns: whom a resolver asks is read from the file it was started with, by every form the init scripts and people write (17-1)":
+        [line.strip() for line in (text("wresf.txt") or "").splitlines()] == [
+            "hand-kresd5-domain.config none",
+            "hand-kresd5-oneline.config tls 203.0.113.99,2001:db8::9",
+            "hand-kresd6-lua-domain.config none",
+            "hand-kresd6-lua-mixed.config rc=1",
+            "hand-kresd6-lua.config tls 203.0.113.99,2001:db8::9",
+            f"kresd5-comment.config plain {RES_PROVIDER}",
+            "kresd5-own.config tls 203.0.113.99",
+            f"kresd5-provider.config plain {RES_PROVIDER}",
+            "kresd5-recursion.config none",
+            f"kresd5-tls.config tls {RES_TLS}",
+            f"kresd6-lua-provider.config plain {RES_PROVIDER}",
+            f"kresd6-lua-tls.config tls {RES_TLS}",
+            "kresd6-provider.json plain 2001:db8::53",
+            "kresd6-recursion.json none",
+            "kresd6-tls.json tls 2001:db8:1::53",
+            "hand-kresd6-comment.yaml none",
+            "hand-kresd6-domain.yaml none",
+            "hand-kresd6-tls.yaml tls 203.0.113.99,2001:db8::9",
+            "hand-unbound-comment.conf none",
+            "hand-unbound-domain.conf none",
+            "hand-unbound-two.conf tls 203.0.113.7",
+            "unbound-openwrt-recursion.conf none",
+            "unbound-openwrt-tls.conf tls 203.0.113.53,2001:db8:1::53",
+            f"unbound-turris-tls.conf tls {RES_TLS}",
+            "none rc=1",
+        ],
+    "dns: port 853 the router listens on and a phone connected to it are no proof of an encrypted way out (17-1)":
+        res(1) == (RES_KNOT, f"{RES_PLAIN} - v konfiguraci není TLS upstream", RES_PROVIDER),
+    "dns: a TLS server chosen on a Turris is DoT, and Servery names that one, not the provider's (17-1)":
+        res(2) == (RES_KNOT, "DoT dle konfigurace", RES_TLS),
+    "dns: a resolver whose file cannot be read says nothing, neither DoT nor plain (17-1)":
+        res(3) == (RES_KNOT, None, None),
+    "dns: a connection from the router to a foreign port 853 is proof, unless the file says plain (17-1)":
+        res(4) == (RES_KNOT, "DoT - ověřeno (aktivní spojení na port 853)", None) and res(5) == res(1),
+    "dns: Knot Resolver 6 forwards by its YAML file when the JSON one does not (17-1)":
+        res(6) == (RES_KNOT, "DoT dle konfigurace", "203.0.113.99,2001:db8::9"),
+    "dns: dnsmasq handed over to https-dns-proxy is DoH, and the provider's servers are not asked (17-1)":
+        res(7) == ("Dnsmasq", "DoH dle konfigurace (https-dns-proxy)", None),
+    "dns: a proxy that runs without dnsmasq knowing encrypts nothing, and neither does one with a public server beside it (17-1)":
+        res(8) == ("Dnsmasq", RES_PLAIN, RES_PROVIDER) and res(9) == ("Dnsmasq", RES_PLAIN, "203.0.113.5"),
+    "dns: Servery are the ones dnsmasq is told and the provider's from resolv.conf.d, each once (17-1)":
+        res(10) == ("Dnsmasq", RES_PLAIN, f"203.0.113.5,{RES_PROVIDER}"),
+    "dns: AdGuard Home is judged by its servers, never by the https:// of its filter lists (17-1)":
+        res(11) == ("AdGuard Home", f"{RES_PLAIN} - v konfiguraci je nešifrovaný upstream", None)
+        and res(12) == ("AdGuard Home", "DoH dle konfigurace (upstream https://)", None)
+        and res(13) == ("AdGuard Home", "Nelze určit (z konfigurace AdGuard Home to neplyne)", None),
+    "dns: the address of an AdGuard Home server, which can hold the id of an account, stays on the router":
+        "SECRETID" not in json.dumps([wres[12], wres[13]]) and "dns.example.net" not in json.dumps([wres[12], wres[13]]),
+    "dns: Unbound's zone in a file it includes counts (17-1)":
+        res(14) == ("Unbound", "DoT dle konfigurace", "203.0.113.7"),
     "top: busybox prints VSZ, the memory is the VmRSS of /proc/PID/status - and unknown for a process gone since (R258)":
         rss_rows(wrss1["top_ram_processes"]) == [{"name": "AdGuardHome", "ram_mb": "rss", "cpu": 50.0}]
         and rss_rows(wrss1["top_cpu_processes"]) == [{"name": "AdGuardHome", "cpu": 50.0, "ram_mb": "rss"}, {"name": "gone", "cpu": 40.0, "ram_mb": None}],
@@ -1124,8 +1183,8 @@ checks = {
     "actions: a renew netifd refuses is a failed action (w19_22, R43)":
         act_calls.get("w19_22") == ["ubus call network.interface.wan renew"]
         and act_results.get("w19_22") == ["22|failed|Selhalo: ubus renew rc=4"],
-    "actions: the agent's HMAC-SHA256 is RFC 2104 - ten vectors on busybox equal Python's hmac, and different keys give different MACs (R259)":
-        len(hmac_got) == len(hmac_expected) == 10 and hmac_got == hmac_expected and len(set(hmac_got)) == 10,
+    "actions: the agent's HMAC-SHA256 is RFC 2104 - eleven vectors on busybox equal Python's hmac, and different keys give different MACs (R259)":
+        len(hmac_got) == len(hmac_expected) == 11 and hmac_got == hmac_expected and len(set(hmac_got)) == 11,
     "actions: a sha256sum that gives no digest is no verdict on the signature - refused with that reason, nothing run, no nonce burnt (w19_24, R259)":
         act_calls.get("w19_24") == [] and text("w19_24_nonce.txt") == "0"
         and act_results.get("w19_24") == ["24|failed|Podpis nelze overit: sha256sum nebo hexdump na routeru chybi nebo nefunguje"],
@@ -1490,7 +1549,9 @@ def upd(tag):
         "leftover": text(f"{tag}_leftover.txt"), "curl": upd_curl.get(tag), "err": err(tag),
         "mark": text(f"{tag}_mark.txt"),
     }
-U = {t: upd(t) for t in ["wupd3", "wupd4", "wupd5", "wupd5b", "wupd6", "wupd7", "wupd8", "wupd9", "wupd9b",
+U = {t: upd(t) for t in ["wupd3", "wupd4", "wupd5", "wupd5b", "wupd6", "wupd7", "wupd8", "wupd9", "wupd9b", "wupd9c",
+                          "wupd12", "wupd12b", "wupd12c", "wupd12d", "wupd12e", "wupd13", "wupd13b",
+                          "wupd14", "wupd14b", "wupd14c", "wupd15", "wupd15a", "wupd15b",
                           "wupd11", "wprob1", "wprob2", "wprob3", "wprob5", "wprob6", "wprob7", "wbad1", "wbad2",
                           "wconf0", "wconf1", "wconf2", "wlim0", "wlim1",
                           "wreb0", "wreb1", "wreb2", "wreb3", "wreb4", "wreb5"]}
@@ -1505,6 +1566,12 @@ def untouched(u, remembered=False):
     started, no download or check file left in the tmpfs."""
     return (u["target"] == "old" and u["dir"] == (DIR_REFUSED if remembered else DIR_ONLY)
             and state(u, 0) == "none" and u["leftover"] == "")
+def failed(tag):
+    """What the report of a run says about the update that did not come."""
+    return payload(tag)["update_failed"]
+def upd_need(size_of):
+    """kB asked for next to the agent: the file and 64 kB, as bk_upd_room counts."""
+    return len(size_of.encode()) // 1024 + 65
 def remembered(u, name):
     """The list on the flash holds exactly the sha of fixture NAME."""
     return [e.split()[:1] for e in (state(u, 1) or "").split(",")] == [[upd_fix.get(name)]]
@@ -1539,9 +1606,31 @@ checks.update({
     "update: a self-check that hangs is killed after 10 s with what it started, refused, and remembered like any other verdict (wupd8)":
         untouched(U["wupd8"], remembered=True) and "neodpovedela do 10 s" in U["wupd8"]["err"] and text("wupd8_procs.txt") == "0"
         and remembered(U["wupd8"], "hang"),
-    "update: a sha mismatch is refused and NOT remembered - the next offer downloads again (wupd9, wupd9b)":
+    "update: a sha mismatch is no verdict - left alone for an hour, not downloaded every minute, and then tried again (wupd9, wupd9b, wupd9c)":
         untouched(U["wupd9"]) and untouched(U["wupd9b"]) and "Checksum nesouhlasi" in U["wupd9"]["err"]
-        and U["wupd9b"]["curl"] == ["http://upd.test/good.sh"] and state(U["wupd9b"], 1) == "none",
+        and U["wupd9"]["curl"] == ["http://upd.test/good.sh"] == U["wupd9c"]["curl"] and U["wupd9b"]["curl"] == []
+        and state(U["wupd9b"], 1) == "none"
+        and failed("wupd9") is None and failed("wupd9b") == {"version": "9.9.9", "why": "checksum", "need_kb": None, "free_kb": None},
+    "update: without room nothing comes down and no mark is written, and the next report says how much is missing (wupd12, wupd12b)":
+        untouched(U["wupd12"]) and U["wupd12"]["curl"] == [] == U["wupd12b"]["curl"] and U["wupd12"]["mark"] == "none"
+        and U["wupd12"]["err"].count("neni misto na novou verzi 9.9.9") == 1 and "neni misto" not in U["wupd12b"]["err"]
+        and failed("wupd12b") == {"version": "9.9.9", "why": "space", "need_kb": upd_need(agent_src), "free_kb": 120},
+    "update: another file is tried at once, the same one after six hours of uptime (wupd12c, wupd12d, wupd12e)":
+        "neni misto na novou verzi 9.9.9" in U["wupd12c"]["err"] and U["wupd12c"]["curl"] == []
+        and untouched(U["wupd12d"]) and U["wupd12d"]["curl"] == []
+        and U["wupd12e"]["target"] == "other" and U["wupd12e"]["prev"] == "old" and U["wupd12e"]["curl"] == ["http://upd.test/good2.sh"]
+        and state(U["wupd12e"], 3) == "none",
+    "update: a folder that takes no mark stops the update before the download, for six hours (wupd13, wupd13b)":
+        [U[t]["target"] for t in ("wupd13", "wupd13b")] == ["old", "old"] and U["wupd13"]["curl"] == [] == U["wupd13b"]["curl"]
+        and state(U["wupd13"], 0) == "none" and "nejde zapsat" in U["wupd13"]["err"] and "nejde zapsat" not in U["wupd13b"]["err"]
+        and failed("wupd13b") == {"version": "9.9.9", "why": "write", "need_kb": None, "free_kb": None},
+    "update: a file the server does not have is asked for once an hour, and no mark stays behind (wupd14, wupd14b, wupd14c)":
+        untouched(U["wupd14"]) and U["wupd14"]["mark"] == "none"
+        and [U[t]["curl"] for t in ("wupd14", "wupd14b", "wupd14c")] == [["http://upd.test/nosuch.sh"], [], ["http://upd.test/nosuch.sh"]]
+        and failed("wupd14b")["why"] == "download",
+    "update: a file refused for good is reported as refused, and with the update switched off nothing is (wupd15, wupd15a, wupd15b)":
+        untouched(U["wupd15"], remembered=True) and U["wupd15a"]["curl"] == []
+        and failed("wupd15a") == {"version": "9.9.9", "why": "refused", "need_kb": None, "free_kb": None} and failed("wupd15b") is None,
     "update: --selfcheck by hand is refused (exit 2, nothing on stdout) and leaves nothing behind (wupd10)":
         text("wupd10_rc.txt") == "2" and text("wupd10.out") == "" and "jen pro kontrolu aktualizace" in (text("wupd10.err") or "")
         and text("wupd10_priv.txt") == "" and text("wupd10_log_before.txt") == text("wupd10_log_after.txt"),

@@ -1,0 +1,7 @@
+rundir: /var/run/knot-resolver
+forward:
+  - subtree: company.example
+    servers:
+      - address: [ 203.0.113.7 ]
+        transport: tls
+        hostname: dns.example.net

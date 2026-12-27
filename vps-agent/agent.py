@@ -111,7 +111,7 @@ if os.path.exists(cfg_path):
     except Exception:
         pass
 
-AGENT_VERSION = "0.1.6"
+AGENT_VERSION = "0.1.7"
 
 # --selfcheck: the updater runs a freshly downloaded copy this way before it
 # replaces the running agent (see self_update). It is the whole collection of
@@ -1105,6 +1105,7 @@ def _probe_smart_status():
         # next run, so a disk attached later is not unseen for a day.
         return "N/A (Nebyly detekovány fyzické disky)", False
     failed = []
+    hot = []
     unknown = []
     timed_out = []
     for drive in drives:
@@ -1123,6 +1124,11 @@ def _probe_smart_status():
             unknown.append(drive)
             continue
         out = res.stdout
+        # An NVMe disk fails the test for every warning it has, and each has a
+        # line of its own. The temperature alone is no disk to replace.
+        if re.findall(r'^- .*', out, re.M) == ['- temperature is above or below threshold']:
+            hot.append(drive)
+            continue
         # Exit-status bit 3 is "DISK FAILING" (smartctl(8)). ATA drives print
         # PASSED/FAILED, SCSI/SAS ones "SMART Health Status: OK" or a failure text.
         if (res.returncode & 8) or 'FAILED' in out or ('Health Status:' in out and 'Health Status: OK' not in out):
@@ -1135,9 +1141,12 @@ def _probe_smart_status():
     # A failing disk wins even when another gave no verdict - an early return
     # on the first silent drive used to hide the failing one behind it.
     # A drive that timed out is asked again next run, so nothing is kept.
+    # The hot ones stand first: a server that does not know them reads the rest.
     final = not timed_out
-    if failed:
-        return "WARNING (Disk /dev/" + ", /dev/".join(failed) + " selhal v SMART)", final
+    said = [", ".join(f"/dev/{d}" for d in names) + word
+            for names, word in ((hot, " hlásí teplotu mimo své meze"), (failed, " selhal v SMART")) if names]
+    if said:
+        return f"WARNING (Disk {', '.join(said)})", final
     if timed_out:
         return "N/A (SMART neodpověděl pro /dev/" + ", /dev/".join(timed_out) + ")", False
     if unknown:
@@ -2011,11 +2020,20 @@ def service_state(name):
     """The state of a service in systemd's words: active, reloading, inactive,
     failed, activating, deactivating, and masked or missing for one that
     cannot be started. An init script knows active, inactive and failed (LSB,
-    and 32 for a crash in OpenRC). None when it cannot be told."""
+    and 32 for a crash in OpenRC). None when it cannot be told.
+
+    exited is active without a process: systemd keeps a unit with
+    RemainAfterExit=yes active when its daemon ends, and that is what it makes
+    of a script in /etc/init.d. It is no proof that nothing runs. A daemon
+    started with `su -` can live in a session of its own, where systemd does
+    not count it. A oneshot unit has done its work and stays active."""
     if os.path.isdir(SYSTEMD_DIR):
-        rc, out = _ask(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', name], 5)
+        rc, out = _ask(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'Type', name], 5)
         unit = dict(re.findall(r'^(\w+)=([a-z-]+)$', out, re.M)) if rc == 0 else {}
-        return {'loaded': unit.get('ActiveState'), 'not-found': 'missing', 'masked': 'masked'}.get(unit.get('LoadState'))
+        state = unit.get('ActiveState')
+        if state == 'active' and unit.get('SubState') == 'exited' and unit.get('Type', 'oneshot') != 'oneshot':
+            state = 'exited'
+        return {'loaded': state, 'not-found': 'missing', 'masked': 'masked'}.get(unit.get('LoadState'))
     script = _init_script(name)
     if script is None:
         return 'missing'
@@ -2098,6 +2116,8 @@ def restart_service(name):
         return "executed", f"Služba '{name}' byla restartována, její stav nejde zjistit"
     if state in ('active', 'reloading'):
         return "executed", f"Služba '{name}' byla restartována a běží"
+    if state == 'exited':
+        return "executed", f"Služba '{name}' byla restartována, ale systemd u ní nevidí žádný běžící proces"
     return "failed", f"Služba '{name}' se po restartu nerozběhla (stav: {state})"
 
 
@@ -2605,4 +2625,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-# bk-agent-end 0.1.6
+# bk-agent-end 0.1.7

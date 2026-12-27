@@ -39,6 +39,7 @@ cp "$here/../vps-agent/agent.sh" "$here/../vps-agent/agent.py" "$work/agent/"
 cp "$here/test_agent_py.py" "$work/tests/"
 # The unit tests read their fixtures next to themselves.
 mkdir -p "$work/tests/linux" && cp -R "$here/linux/fixtures" "$work/tests/linux/"
+cp "$here/openwrt-stubs/hmac_vectors.txt" "$work/tests/"
 docker build -q -t bk-agent-e2e "$here/linux" >/dev/null
 # Two small tmpfs mounts: the update case for a directory without room for
 # the new file.

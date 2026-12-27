@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "openwrt",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "heavy_op_interval_hours": 24,
   "os": "TurrisOS 7.2.3",
   "cpu": 52.4,
@@ -961,6 +961,12 @@
   "ups_status": null,
   "ups_battery_pct": null,
   "auto_update": 0,
+  "update_failed": {
+    "version": "9.9.9",
+    "why": "refused",
+    "need_kb": 459,
+    "free_kb": 120
+  },
   "oom_kills": 0,
   "boot_time": 1789990000,
   "agent_time": 1790000000,

@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "python",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "heavy_op_interval_hours": 24,
   "os": "Debian GNU/Linux 12 (bookworm)",
   "cpu": 97.1,

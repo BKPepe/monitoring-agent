@@ -1,0 +1,6 @@
+rundir: /var/run/knot-resolver
+workers: 2
+#forward:
+#  - subtree: .
+#    servers:
+#      - transport: tls

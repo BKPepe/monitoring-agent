@@ -59,35 +59,31 @@ fi
 [ -n "$STATUS_IGNORE_UNITS" ] && IGNORE_UNITS="$STATUS_IGNORE_UNITS"
 
 # Načtení z externí konfigurace 'agent.cfg'
-ScriptPath=$(dirname "$(readlink -f "$0")" 2>/dev/null || dirname "$0")
-if [ -f "$ScriptPath/agent.cfg" ]; then
+#
+# bk_read_cfg FILE: a NAME=VALUE on each line, with or without quotes, a list
+# also in brackets. Builtins only: xargs, which trimmed the lines, hands what
+# it reads to echo as arguments, and one of the lines is the key.
+bk_read_cfg() {
+    local line key val
     while IFS= read -r line || [ -n "$line" ]; do
-        line=$(echo "$line" | tr -d '\r' | xargs) # trim whitespace
-        if [ -n "$line" ] && [[ ! "$line" =~ ^# ]] && [[ "$line" =~ = ]]; then
-            key=$(echo "${line%%=*}" | xargs)
-            val=$(echo "${line#*=}" | xargs | sed 's/^["'\''\(]*//;s/["'\''\)]*$//')
-            if [ "$key" = "API_URL" ]; then
-                API_URL="$val"
-            elif [ "$key" = "AGENT_KEY" ]; then
-                AGENT_KEY="$val"
-            elif [ "$key" = "AUTO_UPDATE" ]; then
-                AUTO_UPDATE="$val"
-            # These three were env-only before, i.e. unreachable from cron's
-            # empty environment even though the docs pointed at agent.cfg.
-            elif [ "$key" = "HEAVY_OP_INTERVAL_HOURS" ]; then
-                HEAVY_OP_INTERVAL_HOURS="$val"
-            elif [ "$key" = "REMOTE_ACTIONS_ENABLED" ]; then
-                REMOTE_ACTIONS_ENABLED="$val"
-            elif [ "$key" = "ALLOWED_ACTIONS" ]; then
-                ALLOWED_ACTIONS="$val"
-            elif [ "$key" = "RESTART_SERVICES" ]; then
-                RESTART_SERVICES="$val"
-            elif [ "$key" = "IGNORE_UNITS" ]; then
-                IGNORE_UNITS="$val"
-            fi
-        fi
-    done < "$ScriptPath/agent.cfg"
-fi
+        [[ "$line" == *=* ]] || continue
+        line=${line//[$'\r"\'']/}
+        key=${line%%=*}; key=${key#"${key%%[![:space:]]*}"}; key=${key%"${key##*[![:space:]]}"}
+        val=${line#*=}; val=${val#"${val%%[![:space:](]*}"}; val=${val%"${val##*[![:space:])]}"}
+        case "$key" in
+            API_URL) API_URL=$val ;;
+            AGENT_KEY) AGENT_KEY=$val ;;
+            AUTO_UPDATE) AUTO_UPDATE=$val ;;
+            HEAVY_OP_INTERVAL_HOURS) HEAVY_OP_INTERVAL_HOURS=$val ;;
+            REMOTE_ACTIONS_ENABLED) REMOTE_ACTIONS_ENABLED=$val ;;
+            ALLOWED_ACTIONS) ALLOWED_ACTIONS=$val ;;
+            RESTART_SERVICES) RESTART_SERVICES=$val ;;
+            IGNORE_UNITS) IGNORE_UNITS=$val ;;
+        esac
+    done < "$1"
+}
+ScriptPath=$(dirname "$(readlink -f "$0")" 2>/dev/null || dirname "$0")
+[ ! -f "$ScriptPath/agent.cfg" ] || bk_read_cfg "$ScriptPath/agent.cfg"
 
 # Zpracování příkazu pro automatickou registraci: ./agent.sh --register REGISTRATION_TOKEN [API_URL]
 if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
@@ -135,7 +131,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.7"
+AGENT_VERSION="0.1.8"
 LOG_FILE="$ScriptPath/agent.log"
 # One state file for every between-run delta (CPU, disk I/O, network, forks,
 # TS3 CPU), written once per run next to the script. It used to be four files,
@@ -867,7 +863,7 @@ get_smart_status() {
             echo "N/A (Nebyly detekovány fyzické disky)"
             return
         fi
-        sm_failed=""; sm_unknown=""
+        sm_failed=""; sm_unknown=""; sm_hot=""
         for d in $drives; do
             sm_out=$(timeout 20 smartctl -H -n standby "/dev/$d" 2>/dev/null); sm_rc=$?
             # 124 is timeout firing, 125-127 mean the wrapper itself could not
@@ -877,6 +873,9 @@ get_smart_status() {
             case "$sm_rc" in
                 124|125|126|127) sm_unknown="$sm_unknown $d"; continue ;;
             esac
+            # An NVMe disk fails the test for every warning it has, and each has a
+            # line of its own. The temperature alone is no disk to replace.
+            if [ "$(grep '^- ' <<< "$sm_out")" = "- temperature is above or below threshold" ]; then sm_hot="$sm_hot $d"; continue; fi
             # Exit-status bit 3 is "DISK FAILING" (smartctl(8); 124 is timeout's
             # own code). ATA drives print PASSED/FAILED, SCSI/SAS ones
             # "SMART Health Status: OK" or a failure text.
@@ -892,7 +891,11 @@ get_smart_status() {
         done
         # A failing disk wins even when another gave no verdict - an early
         # return on the first silent drive used to hide the failing one behind it.
-        if [ -n "$sm_failed" ]; then echo "WARNING (Disk /dev/$(echo "${sm_failed# }" | sed 's| |, /dev/|g') selhal v SMART)"; return; fi
+        # The hot ones stand first: a server that does not know them reads the rest.
+        sm_say=""
+        [ -z "$sm_hot" ] || sm_say="/dev/$(echo "${sm_hot# }" | sed 's| |, /dev/|g') hlásí teplotu mimo své meze"
+        [ -z "$sm_failed" ] || sm_say="${sm_say:+$sm_say, }/dev/$(echo "${sm_failed# }" | sed 's| |, /dev/|g') selhal v SMART"
+        if [ -n "$sm_say" ]; then echo "WARNING (Disk $sm_say)"; return; fi
         if [ -n "$sm_unknown" ]; then echo "N/A (SMART nedostupné pro /dev/$(echo "${sm_unknown# }" | sed 's| |, /dev/|g'))"; return; fi
         echo "OK"
     else
@@ -1606,13 +1609,22 @@ bk_restart_names() {
 # failed, activating, deactivating, and masked or missing for one that cannot
 # be started. An init script knows active, inactive and failed (LSB, and 32
 # for a crash in OpenRC). Nothing when it cannot be told.
+#
+# exited is active without a process: systemd keeps a unit with
+# RemainAfterExit=yes active when its daemon ends, and that is what it makes
+# of a script in /etc/init.d. It is no proof that nothing runs. A daemon
+# started with `su -` can live in a session of its own, where systemd does
+# not count it. A oneshot unit has done its work and stays active.
 bk_service_state() { # NAME
-    local out load=""
+    local out load="" state=""
     if [ -d /run/systemd/system ]; then
-        out=$(timeout 5 systemctl show -p LoadState -p ActiveState "$1" 2>/dev/null 9>&-) || return 0
+        out=$(timeout 5 systemctl show -p LoadState -p ActiveState -p SubState -p Type "$1" 2>/dev/null 9>&-) || return 0
         [[ "$out" =~ LoadState=([a-z-]+) ]] && load="${BASH_REMATCH[1]}"
         case "$load" in
-            loaded) [[ "$out" =~ ActiveState=([a-z-]+) ]] && echo "${BASH_REMATCH[1]}" ;;
+            loaded)
+                [[ "$out" =~ ActiveState=([a-z-]+) ]] && state="${BASH_REMATCH[1]}"
+                [[ "$state" = active && "$out" =~ SubState=exited && "$out" =~ Type=[a-z] && ! "$out" =~ Type=oneshot ]] && state=exited
+                echo "$state" ;;
             not-found) echo missing ;;
             masked) echo masked ;;
         esac
@@ -1699,11 +1711,37 @@ bk_restart_service() { # NAME
     fi
     case "$state" in
         active|reloading) act_status=executed; act_text="Služba '$1' byla restartována a běží" ;;
+        exited) act_status=executed; act_text="Služba '$1' byla restartována, ale systemd u ní nevidí žádný běžící proces" ;;
         '') act_status=executed; act_text="Služba '$1' byla restartována, její stav nejde zjistit" ;;
         *) act_text="Služba '$1' se po restartu nerozběhla (stav: $state)" ;;
     esac
 }
 bk_restart_names
+
+# bk_hmac_sha256 KEY MESSAGE prints HMAC-SHA256 (RFC 2104) as 64 hex digits,
+# nothing when it cannot be computed. `openssl dgst -hmac KEY` had the key in
+# its argv. Here it reaches od on stdin, and both pads are formats of printf,
+# which is a builtin: three-digit octal escapes. A key longer than the block
+# of 64 bytes is its own digest first. agent_openwrt.sh has the same function.
+bk_hmac_sha256() {
+    local key byte esc digest inner="" outer="" i
+    key=$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n')
+    if [ "${#key}" -gt 128 ]; then key=$(printf '%s' "$1" | sha256sum); key=${key%% *}; fi
+    [[ "$key" =~ ^[0-9a-f]*$ ]] || return 1
+    for ((i = 0; i < 64; i++)); do
+        byte=0
+        [ -z "$key" ] || { byte=$((16#${key:0:2})); key=${key:2}; }
+        printf -v esc '\\%03o' $((byte ^ 0x36)); inner+=$esc
+        printf -v esc '\\%03o' $((byte ^ 0x5c)); outer+=$esc
+    done
+    # shellcheck disable=SC2059 # the pads are formats
+    digest=$({ printf "$inner"; printf '%s' "$2"; } | sha256sum); digest=${digest%% *}
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    for ((i = 0; i < 64; i += 2)); do printf -v esc '\\%03o' $((16#${digest:i:2})); outer+=$esc; done
+    # shellcheck disable=SC2059
+    digest=$(printf "$outer" | sha256sum); digest=${digest%% *}
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] && echo "$digest"
+}
 
 # 8. Sestavení JSON payloadu
 
@@ -1898,13 +1936,34 @@ log_debug "Odesílám data na $API_URL..."
 http_code=""
 body=""
 
+# Every body carries the agent's key, and /proc/<pid>/cmdline is readable to
+# every local user: curl takes it on stdin, wget from a file mktemp made for
+# this user alone. printf is a builtin, so it has no argv of its own.
+#
+# bk_wget_post BODY ARGUMENT...: BusyBox before 1.35 has no --post-file and
+# /tmp may be full. The body then goes in the arguments, as it did: a server
+# that stops reporting is worse.
+bk_wget_post() {
+    local post_body=$1 post_file rc
+    shift
+    if wget --help 2>&1 | grep -q -e '--post-file' && post_file=$(mktemp /tmp/status-wget-post.XXXXXX 2>/dev/null); then
+        if printf '%s' "$post_body" 2>/dev/null > "$post_file"; then
+            wget --post-file="$post_file" "$@"
+            rc=$?
+            rm -f "$post_file"
+            return "$rc"
+        fi
+        rm -f "$post_file"
+    fi
+    wget --post-data="$post_body" "$@"
+}
 if command -v curl >/dev/null 2>&1; then
-    response=$(curl -s -m 30 --connect-timeout 10 -w "\n%{http_code}" -X POST -H "Content-Type: application/json" -d "$payload" "$API_URL")
+    response=$(printf '%s' "$payload" | curl -s -m 30 --connect-timeout 10 -w "\n%{http_code}" -X POST -H "Content-Type: application/json" --data-binary @- "$API_URL")
     http_code=$(echo "$response" | tail -n 1)
     body=$(echo "$response" | head -n -1)
 elif command -v wget >/dev/null 2>&1; then
     headers_file=$(mktemp /tmp/status-wget-hdr.XXXXXX 2>/dev/null || echo "/tmp/status-wget-hdr-$$")
-    body=$(wget -T 30 -t 2 --post-data="$payload" --header="Content-Type: application/json" --server-response -q -O - "$API_URL" 2>"$headers_file")
+    body=$(bk_wget_post "$payload" -T 30 -t 2 --header="Content-Type: application/json" --server-response -q -O - "$API_URL" 2>"$headers_file")
     http_code=$(grep -E '^[[:space:]]*HTTP/' "$headers_file" | tail -n 1 | awk '{print $2}')
     rm -f "$headers_file"
 else
@@ -1928,9 +1987,9 @@ if [ "$http_code" = "200" ]; then
         ar_id="$1"; ar_status="$2"; ar_msg="$3"
         ar_payload="{\"agent_key\":\"$(json_str "$AGENT_KEY")\",\"action_result\":{\"action_id\":${ar_id},\"status\":\"$(json_str "$ar_status")\",\"message\":\"$(json_str "$ar_msg")\"}}"
         if command -v curl >/dev/null 2>&1; then
-            curl -s -m 10 -X POST -H "Content-Type: application/json" -d "$ar_payload" "$API_URL" >/dev/null 2>&1
+            printf '%s' "$ar_payload" | curl -s -m 10 -X POST -H "Content-Type: application/json" --data-binary @- "$API_URL" >/dev/null 2>&1
         elif command -v wget >/dev/null 2>&1; then
-            wget -T 10 --post-data="$ar_payload" --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
+            bk_wget_post "$ar_payload" -T 10 --header="Content-Type: application/json" -q -O /dev/null "$API_URL" >/dev/null 2>&1
         fi
     }
 
@@ -2023,10 +2082,8 @@ if [ "$http_code" = "200" ]; then
 
             if [ $time_diff -le 30 ]; then
                 calc_str="action=${act_type}|ts=${act_ts}|nonce=${act_nonce}"
-                calc_sig=""
-                if command -v openssl >/dev/null 2>&1; then
-                    calc_sig=$(echo -n "$calc_str" | openssl dgst -sha256 -hmac "$AGENT_KEY" 2>/dev/null | awk '{print $NF}')
-                elif command -v python3 >/dev/null 2>&1; then
+                calc_sig=$(bk_hmac_sha256 "$AGENT_KEY" "$calc_str" 2>/dev/null)
+                if [ -z "$calc_sig" ] && command -v python3 >/dev/null 2>&1; then
                     # Via the environment, not interpolated into Python source:
                     # the nonce comes from the server and a quote in it would
                     # have been code running as root.
@@ -2313,4 +2370,4 @@ if [ "$AUTO_UPDATE" = "1" ]; then
 fi
 
 log_message "Hotovo."
-# bk-agent-end 0.1.7
+# bk-agent-end 0.1.8

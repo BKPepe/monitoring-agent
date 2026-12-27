@@ -117,12 +117,34 @@ for kind in ("sh", "py"):
         _, res = posts(f"{kind}-{case}")
         check(f"{kind}: {case}: the answer says how the restart went ({words})",
               f.get("restarts") == "1" and [r.get("status") for r in res] == [status] and words in res[0].get("message", ""))
-    show = "show -p LoadState -p ActiveState bkunit,"
+    for case in ("argv-curl", "argv-wget"):
+        if (kind, case) == ("py", "argv-wget"):
+            continue
+        f = facts(f"{kind}-{case}")
+        reps, res = posts(f"{kind}-{case}")
+        # agent.py sends by itself, without a program.
+        sent = "0" if kind == "py" else "2"
+        check(f"{kind}: {case}: report and result arrive, and the key is in no argument of any program "
+              f"(spied {f.get('spied')}, sent {f.get('sent')}, with the key {f.get('with_key')}, "
+              f"modes {f.get('body_modes')}, left {f.get('bodies_left')})",
+              reps == [cur] and [r.get("status") for r in res] == ["executed"] and int(f.get("spied", "0")) >= (5 if kind == "py" else 100)
+              and f.get("sent") == sent and f.get("with_key") == "0" and f.get("bodies_left") == "0"
+              and f.get("body_modes", "").split() == (["600", "600"] if case == "argv-wget" else []))
+    for case in ("argv-oldwget", "argv-nofile") if kind == "sh" else ():
+        f = facts(f"sh-{case}")
+        reps, res = posts(f"sh-{case}")
+        check(f"sh: {case}: a server where wget gets no file still reports and answers",
+              reps == [cur] and [r.get("status") for r in res] == ["executed"] and f.get("body_modes") == ""
+              and f.get("bodies_left") == "0")
+    ask = "show -p LoadState -p ActiveState -p SubState -p Type "
+    show = ask + "bkunit,"
     for case, state, status, words, calls in (
             ("sd-starts", "failed", "executed", "restartována a běží", show + "restart bkunit," + show),
             ("sd-fails", "failed", "failed", "nerozběhla (stav: activating)", show + "restart bkunit," + show),
             ("sd-missing", "missing", "failed", "se nepodařil (stav: missing)", show + "restart bkunit," + show),
-            ("sd-stuck", "failed", "failed", "nedoběhl do dvou minut", show + "restart bkunit,")):
+            ("sd-stuck", "failed", "failed", "nedoběhl do dvou minut", show + "restart bkunit,"),
+            ("sd-exited", "exited", "executed", "systemd u ní nevidí žádný běžící proces", show + "restart bkunit," + show),
+            ("sd-oneshot", "active", "executed", "restartována a běží", show + "restart bkunit," + show)):
         if (kind, case) == ("py", "sd-stuck"):
             continue  # test_agent_py.py has it
         f = facts(f"{kind}-{case}")
@@ -132,7 +154,7 @@ for kind in ("sh", "py"):
               and [r.get("status") for r in res] == [status] and words in res[0].get("message", ""))
     f = facts(f"{kind}-sd-mute")
     check(f"{kind}: a systemctl that hangs is asked once and holds the report only for seconds",
-          f.get("calls") == "show -p LoadState -p ActiveState a," and int(f.get("secs", "999")) < 45
+          f.get("calls") == ask + "a," and int(f.get("secs", "999")) < 45
           and offered(f"{kind}-sd-mute") == [[{"name": n, "state": None} for n in "abc"]])
 
     f = facts(f"{kind}-act-replay")

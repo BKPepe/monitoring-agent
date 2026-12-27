@@ -1,7 +1,7 @@
 {
   "agent_key": "",
   "agent_type": "bash",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "os": "Debian GNU/Linux 12 (bookworm)",
   "cpu": 96.3,
   "cpu_steal": 0.0,

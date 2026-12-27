@@ -72,6 +72,30 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
+# Whoever stands here in PATH is written down with every argument, and then
+# does its work: /proc/<pid>/cmdline is what any local user can read. The
+# file wget sends goes along with its mode.
+mkdir -p /tmp/spy
+cat > /tmp/spy/.spy <<'EOF'
+#!/bin/sh
+me=${0##*/}
+printf '%s %s\n' "$me" "$*" >> "$BK_SPY_LOG"
+for a; do case "$a" in --post-file=*) echo "body-mode $(/usr/bin/stat -c %a "${a#--post-file=}")" >> "$BK_SPY_LOG" ;; esac; done
+exec "/usr/bin/$me" "$@"
+EOF
+chmod +x /tmp/spy/.spy
+for tool in /usr/bin/*; do ln -s .spy "/tmp/spy/${tool##*/}"; done
+mkdir -p /tmp/oldwget /tmp/nofile
+cat > /tmp/oldwget/wget <<'EOF'
+#!/bin/sh
+case "$*" in
+    --help) echo 'Usage: wget [-cqS] [--spider] [-O FILE] [--header STR] [--post-data STR] [-T SEC] URL...' >&2; exit 1 ;;
+    *--post-file*) echo 'wget: unrecognized option: post-file' >&2; exit 1 ;;
+esac
+exec /tmp/spy/wget "$@"
+EOF
+printf '#!/bin/sh\ncase "$*" in *status-wget-post*) exit 1 ;; esac\nexec /tmp/spy/mktemp "$@"\n' > /tmp/nofile/mktemp
+chmod +x /tmp/oldwget/wget /tmp/nofile/mktemp
 # Two minutes are two seconds here: the limit of a restart, without waiting.
 printf '#!/bin/sh\nsecs=$1; shift\n[ "$secs" != 120 ] || secs=2\nexec %s "$secs" "$@"\n' "$(command -v timeout)" > /tmp/fakesd/timeout
 chmod +x /tmp/fakesd/*
@@ -176,6 +200,10 @@ variant() {
     sha_of "$out"
 }
 
+# unit TYPE ACTIVE SUB: what `systemctl show` says of a loaded unit, in the
+# order of systemd 252 and 257.
+unit() { printf 'Type=%s\nLoadState=loaded\nActiveState=%s\nSubState=%s\n' "$1" "$2" "$3"; }
+
 # list DIR NAMES: the services this server lets the dashboard restart.
 list() { sed -i "s/^RESTART_SERVICES=.*/RESTART_SERVICES=\"$2\"/" "$1/agent.cfg"; }
 
@@ -256,22 +284,58 @@ for kind in sh py; do
         facts "$kind" "$d" "$kind-act-$c"
     done
 
+    # The key is in no argument of any program: not with the report, not with
+    # the result of an action, and not while the signature is checked.
+    # agent.sh once more with wget alone, and with a wget that takes no file
+    # (BusyBox before 1.35) and a /tmp that gives none: there the reports go on.
+    for c in curl wget oldwget nofile; do
+        [ "$kind-$c" = "$kind-curl" ] || [ "$kind" = sh ] || continue
+        d=$(new_case "$kind" "argv-$c")
+        scenario "$(act_json restart_service bkfake)"
+        export BK_SPY_LOG="/tmp/spy-$kind-$c.log"
+        : > "$BK_SPY_LOG"
+        if [ "$c" != curl ]; then
+            mv /usr/bin/curl /usr/bin/curl.away
+            mv /tmp/spy/curl /tmp/spy/.curl.away
+        fi
+        first=/tmp/spy
+        case "$c" in oldwget|nofile) first="/tmp/$c:/tmp/spy" ;; esac
+        run_agent "$kind" "$d" "$kind-argv-$c" PATH="$first:$PATH"
+        if [ "$c" != curl ]; then
+            mv /usr/bin/curl.away /usr/bin/curl
+            mv /tmp/spy/.curl.away /tmp/spy/curl
+        fi
+        facts "$kind" "$d" "$kind-argv-$c"
+        {
+            echo "spied=$(wc -l < "$BK_SPY_LOG")"
+            echo "sent=$(grep -c "^$( [ "$c" = curl ] && echo curl || echo wget) .*agent_api.php" "$BK_SPY_LOG")"
+            echo "with_key=$(grep -c "$KEY" "$BK_SPY_LOG")"
+            echo "body_modes=$(sed -n 's/^body-mode //p' "$BK_SPY_LOG" | tr '\n' ' ')"
+            echo "bodies_left=$(find /tmp -maxdepth 1 -name 'status-wget-*' | wc -l)"
+        } >> "$OUT/$kind-argv-$c.facts"
+        unset BK_SPY_LOG
+    done
+
     # The same on a server systemd runs: a service that is down and starts,
     # one that starts and falls over, one the server does not have, a restart
     # that never ends (agent.sh only, the limit of the other is not in PATH),
-    # and a systemctl that says nothing at all about any of three services.
+    # one made of an init script whose daemon is gone before the restart and
+    # after it, a oneshot unit that did its work, and a systemctl that says
+    # nothing at all about any of three services.
     mkdir -p /run/systemd/system
-    for c in starts fails missing stuck mute; do
+    for c in starts fails missing stuck exited oneshot mute; do
         [ "$kind-$c" != py-stuck ] || continue
         export BK_SD="/tmp/sd-$kind-$c"
         rm -rf "$BK_SD"; mkdir -p "$BK_SD"
         d=$(new_case "$kind" "sd-$c")
         list "$d" bkunit
         scenario "$(act_json restart_service bkunit)"
-        [ "$c" = missing ] || printf 'LoadState=loaded\nActiveState=failed\n' > "$BK_SD/bkunit.show"
+        [ "$c" = missing ] || unit forking failed failed > "$BK_SD/bkunit.show"
         case "$c" in
-            starts) printf 'LoadState=loaded\nActiveState=active\n' > "$BK_SD/bkunit.after" ;;
-            fails) printf 'LoadState=loaded\nActiveState=activating\n' > "$BK_SD/bkunit.after" ;;
+            starts) unit forking active running > "$BK_SD/bkunit.after" ;;
+            fails) unit forking activating auto-restart > "$BK_SD/bkunit.after" ;;
+            exited) unit forking active exited > "$BK_SD/bkunit.show" ;;
+            oneshot) unit oneshot active exited > "$BK_SD/bkunit.show" ;;
             missing) echo 5 > "$BK_SD/bkunit.rc" ;;
             stuck) touch "$BK_SD/bkunit.stuck" ;;
             mute) touch "$BK_SD/a.hang" "$BK_SD/b.hang" "$BK_SD/c.hang"; list "$d" "a, b, c"; scenario '{}' ;;

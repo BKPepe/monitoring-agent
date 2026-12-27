@@ -250,6 +250,25 @@ class CloudProvider(AgentTestCase):
         self.assertIsNone(self.provider("QEMU", "Standard PC (Q35 + ICH9, 2009)", "SeaBIOS"))
 
 
+def smart_cases():
+    """fixtures/smart_health.txt, which agent_sh_units.sh reads too."""
+    with open(os.path.join(os.path.dirname(UPDATES), "smart_health.txt"), encoding="utf-8") as f:
+        for line in f:
+            if line.strip() and not line.startswith("#"):
+                disks, want = [x.strip() for x in line.split("|")]
+                answers = {}
+                for disk in disks.split():
+                    name, code, *reasons = disk.split(":")
+                    verdict = "PASSED" if code == "0" else "FAILED!"
+                    answers[name] = (f"SMART overall-health self-assessment test result: {verdict}\n"
+                                     + "".join(f"- {SMART_REASONS[r]}\n" for r in reasons) + "\n", int(code))
+                yield answers, want
+
+
+SMART_REASONS = {"temperature": "temperature is above or below threshold", "spare": "available spare has fallen below threshold",
+                 "readonly": "media has been placed in read only mode"}
+
+
 class SmartProbe(AgentTestCase):
     def probe(self, drives, answers):
         """_probe_smart_status() over fake drives; answers maps a drive to its
@@ -280,6 +299,11 @@ class SmartProbe(AgentTestCase):
         self.assertEqual((result, final), ("WARNING (Disk /dev/sdb selhal v SMART)", False))
         result, final = self.probe(['sda', 'sdb'], {'sda': slow, 'sdb': ('SMART overall-health: PASSED', 0)})
         self.assertEqual((result, final), ("N/A (SMART neodpověděl pro /dev/sda)", False))
+
+    def test_a_hot_disk_is_no_failing_one(self):
+        for answers, want in smart_cases():
+            result, final = self.probe(sorted(answers), answers)
+            self.assertEqual((result, final), (want, True))
 
     def test_a_healthy_set_is_final(self):
         self.assertEqual(self.probe(['sda'], {'sda': ('SMART overall-health: PASSED', 0)}), ("OK", True))
@@ -488,10 +512,16 @@ class RestartServices(AgentTestCase):
     def test_states_of_systemd_units(self):
         for show, want in (("LoadState=loaded\nActiveState=active\n", "active"), ("ActiveState=failed\nLoadState=loaded\n", "failed"),
                            ("LoadState=not-found\nActiveState=inactive\n", "missing"), ("LoadState=masked\nActiveState=inactive\n", "masked"),
-                           ("LoadState=bad-setting\nActiveState=inactive\n", None), ("ActiveState=active\n", None), ("", None)):
+                           ("LoadState=bad-setting\nActiveState=inactive\n", None), ("ActiveState=active\n", None), ("", None),
+                           # systemd 252 and 257: the daemon of an init script runs, it has ended, and a oneshot unit.
+                           ("Type=forking\nLoadState=loaded\nActiveState=active\nSubState=running\n", "active"),
+                           ("Type=forking\nLoadState=loaded\nActiveState=active\nSubState=exited\n", "exited"),
+                           ("Type=oneshot\nLoadState=loaded\nActiveState=active\nSubState=exited\n", "active"),
+                           # A unit that is no service has no type.
+                           ("LoadState=loaded\nActiveState=active\nSubState=exited\n", "active")):
             self.systemctl(show)
             self.assertEqual(self.agent.service_state("svc"), want, show)
-        self.assertEqual(self.asked, [["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "svc"]])
+        self.assertEqual(self.asked, [["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "-p", "Type", "svc"]])
         self.systemctl("LoadState=loaded\nActiveState=active\n", show_rc=1)
         self.assertIsNone(self.agent.service_state("svc"))
 
@@ -516,6 +546,7 @@ class RestartServices(AgentTestCase):
     def test_how_a_restart_went(self):
         ok = "LoadState=loaded\nActiveState="
         for show, code, want in ((ok + "active\n", 0, ("executed", "restartována a běží")), (ok + "reloading\n", 0, ("executed", "a běží")),
+                                 ("Type=forking\nSubState=exited\n" + ok + "active\n", 0, ("executed", "nevidí žádný běžící proces")),
                                  (ok + "failed\n", 0, ("failed", "nerozběhla (stav: failed)")),
                                  (ok + "activating\n", 0, ("failed", "nerozběhla (stav: activating)")),
                                  ("", 0, ("executed", "nejde zjistit")), (ok + "failed\n", 1, ("failed", "se nepodařil (stav: failed)")),

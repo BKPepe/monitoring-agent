@@ -14,6 +14,7 @@
 #   BK_STUB_RESOLVER=<name>    resolver.common.prefered_resolver (Turris)
 #   BK_STUB_MWAN3=failover     the catch-all IPv4 rule uses wan_wwan instead
 #                              of balanced (see the mwan3 stub)
+#   BK_STUB_DHCP=<lines>       more lines of `uci show dhcp`, dnsmasq's own
 echo "$*" >> /work/out/uci_calls.log 2>/dev/null
 # `uci -q get x` and `uci get x` are the same question here.
 set -- $(echo "$*" | sed 's/^-q //')
@@ -63,6 +64,8 @@ case "$*" in
       "network.lte.proto='qmi'" "network.lte.apn='internet'" \
       "network.wg0=interface" "network.wg0.proto='wireguard'"
     [ "$BK_STUB_WG_PORT" = none ] || echo "network.wg0.listen_port='51820'" ;;
-  "show dhcp") printf 'dhcp.@host[0]=host\ndhcp.@host[0].name=a\ndhcp.@host[1]=host\ndhcp.@host[2]=host\n' ;;
+  "show dhcp")
+    [ -z "$BK_STUB_DHCP" ] || printf '%s\n' "$BK_STUB_DHCP"
+    printf 'dhcp.@host[0]=host\ndhcp.@host[0].name=a\ndhcp.@host[1]=host\ndhcp.@host[2]=host\n' ;;
   *) exit 1 ;;
 esac

@@ -43,12 +43,42 @@ check "restart: ten at most" "$(names 1 "reboot_server, restart_service" "s0,s1,
 check "restart: nothing without a list, the action or the consent" \
     "$(names 1 restart_service "")$(names 1 reboot_server nginx)$(names 1 "" nginx)$(names 0 restart_service nginx)" ""
 
+# The signature of a remote action, over the vectors of agent_openwrt.sh and
+# against Python's hmac.
+load bk_hmac_sha256
+vectors=/work/tests/hmac_vectors.txt
+check "hmac: RFC 2104, as Python's hmac says" \
+    "$(while IFS=$'\t' read -r k m; do bk_hmac_sha256 "$k" "$m"; done < "$vectors")" \
+    "$(python3 -c 'import hashlib, hmac, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    k, m = line.rstrip("\n").split("\t", 1)
+    print(hmac.new(k.encode(), m.encode(), hashlib.sha256).hexdigest())' "$vectors")"
+check "hmac: over all eleven vectors" "$(wc -l < "$vectors")" "11"
+
 # What waits to be updated: the same made-up servers, and the same answers, as
 # test_agent_py.py wants from agent.py. A fresh directory for each, its bin/
 # first in PATH.
 updates="$(dirname "$0")/fixtures/updates"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# What stands around a value in agent.cfg goes, what stands in it stays.
+load bk_read_cfg
+cfg() ( # LINE...
+    # shellcheck disable=SC2034 # bk_read_cfg sets them
+    API_URL=- AGENT_KEY=- ALLOWED_ACTIONS=- RESTART_SERVICES=-
+    printf '%s\n' "$@" > "$tmp/agent.cfg"
+    bk_read_cfg "$tmp/agent.cfg"
+    echo "$API_URL|$AGENT_KEY|$ALLOWED_ACTIONS|$RESTART_SERVICES"
+)
+check "cfg: as the registration writes it" \
+    "$(cfg 'API_URL="https://a.example/status/agent_api.php?x=1"' 'AGENT_KEY="0123abcd"')" "https://a.example/status/agent_api.php?x=1|0123abcd|-|-"
+check "cfg: single quotes, none, spaces and the line ends of Windows" \
+    "$(cfg $'API_URL=\'https://a.example\'\r' $'  AGENT_KEY = 0123abcd  \r' $'\tRESTART_SERVICES="a, b" ')" "https://a.example|0123abcd|-|a, b"
+check "cfg: a list in brackets" "$(cfg 'ALLOWED_ACTIONS=("restart_service" "reboot_server")')" "-|-|restart_service reboot_server|-"
+check "cfg: a comment, a line without a value and an unknown name set nothing" \
+    "$(cfg '# AGENT_KEY="x"' "#it's = one" 'AGENT_KEY' 'export AGENT_KEY=x' 'MY_AGENT_KEY=x' '')" "-|-|-|-"
+check "cfg: the last line without its end" "$(printf 'AGENT_KEY=ab' > "$tmp/agent.cfg"; bk_read_cfg "$tmp/agent.cfg"; echo "$AGENT_KEY")" "ab"
+
 for fn in bk_exists bk_newest bk_apt_count bk_apt_auto bk_updates_apt bk_dnf_count bk_dnf_auto bk_updates_dnf \
     bk_updates_apk bk_updates bk_updates_due bk_updates_json; do load "$fn"; done
 n=0
@@ -229,6 +259,39 @@ smart_due() ( # SAID [INSTALLED]
 )
 check "smart: a verdict holds for the day, a missing tool until it is there" \
     "$(smart_due OK yes) $(smart_due "N/A (smartctl chybí)") $(smart_due "N/A (smartctl chybí)" yes)" "0 0 1"
+
+# What the disks say, over the same table as test_agent_py.py.
+load get_smart_status
+mkdir -p "$tmp/smart"
+cat > "$tmp/smart/lsblk" <<'EOF'
+#!/bin/sh
+for disk in $BK_DISKS; do echo "${disk%%:*} disk"; done
+EOF
+cat > "$tmp/smart/smartctl" <<'EOF'
+#!/bin/sh
+for dev; do :; done
+for disk in $BK_DISKS; do
+    IFS=:; set -- $disk; unset IFS
+    [ "/dev/$1" = "$dev" ] || continue
+    code=$2; shift 2
+    [ "$code" = 0 ] && verdict=PASSED || verdict='FAILED!'
+    echo "SMART overall-health self-assessment test result: $verdict"
+    for reason; do
+        case "$reason" in
+            temperature) echo "- temperature is above or below threshold" ;;
+            spare) echo "- available spare has fallen below threshold" ;;
+            readonly) echo "- media has been placed in read only mode" ;;
+        esac
+    done
+    echo
+    exit "$code"
+done
+EOF
+chmod +x "$tmp/smart/lsblk" "$tmp/smart/smartctl"
+while IFS='|' read -r disks want; do
+    case "$disks" in ''|'#'*) continue ;; esac
+    check "smart: $disks" "$(PATH="$tmp/smart:$PATH" BK_DISKS="$disks" get_smart_status)" "${want# }"
+done < "$(dirname "$0")/fixtures/smart_health.txt"
 
 # What systemd lists as failed.
 mkdir -p "$tmp/systemd"

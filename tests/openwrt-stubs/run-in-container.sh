@@ -21,11 +21,12 @@
 # speedtest results come from and what a 200 really acknowledges), wupl1..7
 # (which uplink carried a speedtest), wpath1..13 (the path the packets take,
 # the port's MIB split and the SFP module), wfw1..3 (what "the firewall is up"
-# is read from), wdns1/wdns3 (the DNS probe's exit status), wrun1..7 (the
+# is read from), wdns1/wdns3 (the DNS probe's exit status), wresf with
+# wres1..14 (whom the resolver asks, and is that encrypted), wrun1..7 (the
 # run's own clock and the runs that produced no report) and wlog1..9 (the
 # masked error lines behind the log count, and who may switch them off),
 # wsc1 (which socket counts as a listening port),
-# wupd1..11 with wprob1..7, wconf0..2, wlim0..1 and wreb0..5 (the self-update:
+# wupd1..15 with wprob1..7, wconf0..2, wlim0..1 and wreb0..5 (the self-update:
 # swap, end mark, self-check, direction, probation, rollback, a reboot in the
 # probation), wcron0/wcron (a cron PATH without sbin), wlte1..2 (LTE_API),
 # wcfg1..5 with wcfgu (the cfg's integers are decimal and clamped), whl1..5,
@@ -686,8 +687,88 @@ mkdir -p /tmp/notop
 printf '#!/bin/sh\nexit 1\n' > /tmp/notop/top && chmod +x /tmp/notop/top
 pl wdnsm
 PATH="/tmp/notop:$PATH" BK_STUB_PIDOF_RUNNING=dnsmasq sh agent_openwrt.sh --dry-run > $OUT/wdnsm.json 2> $OUT/wdnsm.err
-rm -rf /tmp/notop
 fresh
+# --- wresf, wres1..wres14: whom the resolver asks, and is that encrypted ------
+# The card used to say DoT because /etc/config/resolver names port 853, which
+# is the port the router LISTENS on, while the queries left in the clear.
+#   wresf      the function alone over dns/ (dns/README.md), one line a file
+#   wres1      Knot Resolver 5 forwards to the provider, a phone at home is
+#              connected to the router's own port 853
+#   wres2      the same with a TLS server chosen
+#   wres3      the file is gone and nothing is connected: unknown
+#   wres4      the file is gone, one connection from here to a port 853
+#   wres5      that connection beside a file that says plain: not the resolver
+#   wres6      version 6: the JSON file forwards nowhere, the YAML one does
+#   wres7      dnsmasq handed over to https-dns-proxy
+#   wres8      https-dns-proxy runs, nobody told dnsmasq
+#   wres9      dnsmasq asks the proxy and a public server as well
+#   wres10     dnsmasq has a server of its own next to the provider's
+#   wres11..13 AdGuard Home: a plain server, a DoH one (the filter lists are
+#              https:// in both), the list in a file of its own
+#   wres14     Unbound of OpenWrt, the zone is in unbound_ext.conf
+sed -n '/^bk_dns_forward() {/,/^}/p' agent_openwrt.sh > /tmp/dnsf.sh
+( . /tmp/dnsf.sh
+  for _f in /work/stubs/dns/*.config /work/stubs/dns/*.json /work/stubs/dns/*.yaml /work/stubs/dns/*.conf /work/stubs/dns/none; do
+      if bk_dns_forward "$_f"; then echo "${_f##*/} $_df_how $_df_srv"; else echo "${_f##*/} rc=1 $_df_how$_df_srv"; fi
+  done ) > $OUT/wresf.txt
+resrun() { # TAG RUNNING [DHCP LINES]
+    pl "$1"
+    PATH="/tmp/notop:$PATH" BK_STUB_PIDOF_RUNNING="$2" BK_STUB_DHCP="$3" \
+        sh agent_openwrt.sh --dry-run > "$OUT/$1.json" 2> "$OUT/$1.err"
+    fresh
+}
+DNSF=/work/stubs/dns
+FTCP=/tmp/fakeroot/proc/net/tcp
+_tcph='  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode'
+_in='   0: 010200C0:0355 640200C0:C350 01 00000000:00000000 00:00000000 00000000     0        0 4242 1'
+_out='   1: 020200C0:9C40 357100CB:0355 01 00000000:00000000 00:00000000 00000000     0        0 4243 1'
+printf "config resolver 'common'\n\toption port_tls '853'\n\toption net_tls '1'\n" > /etc/config/resolver
+printf '%s\n%s\n' "$_tcph" "$_in" > "$FTCP"
+cp $DNSF/kresd5-provider.config /tmp/kresd.config
+resrun wres1 "kresd dnsmasq"
+cp $DNSF/kresd5-tls.config /tmp/kresd.config
+resrun wres2 "kresd dnsmasq"
+rm -f /tmp/kresd.config
+resrun wres3 "kresd dnsmasq"
+printf '%s\n%s\n%s\n' "$_tcph" "$_in" "$_out" > "$FTCP"
+resrun wres4 "kresd dnsmasq"
+cp $DNSF/kresd5-provider.config /tmp/kresd.config
+resrun wres5 "kresd dnsmasq"
+rm -f /tmp/kresd.config "$FTCP"
+mkdir -p /var/run/knot-resolver /etc/knot-resolver
+cp $DNSF/kresd6-recursion.json /var/run/knot-resolver/config.json
+cp $DNSF/hand-kresd6-tls.yaml /etc/knot-resolver/config.yaml
+resrun wres6 "kresd dnsmasq"
+rm -rf /var/run/knot-resolver /etc/knot-resolver /etc/config/resolver
+mkdir -p /tmp/resolv.conf.d
+printf '# Interface wan\nnameserver 192.0.2.53\nnameserver 192.0.2.54\n# Interface lte\nnameserver 192.0.2.54\nnameserver 2001:db8::53\n' > /tmp/resolv.conf.d/resolv.conf.auto
+_dn="dhcp.@dnsmasq[0]=dnsmasq
+dhcp.@dnsmasq[0].domain='lan'"
+_doh="$_dn
+dhcp.@dnsmasq[0].server='/mask.icloud.com/' '/company.example/192.0.2.9' '127.0.0.1#5053' '127.0.0.1#5054'"
+resrun wres7 "dnsmasq https-dns-proxy" "$_doh
+dhcp.@dnsmasq[0].doh_server='127.0.0.1#5053' '127.0.0.1#5054'
+dhcp.@dnsmasq[0].noresolv='1'"
+resrun wres8 "dnsmasq https-dns-proxy cloudflared" "$_dn"
+resrun wres9 "dnsmasq https-dns-proxy" "$_doh '203.0.113.5#53'
+dhcp.@dnsmasq[0].noresolv='1'"
+resrun wres10 dnsmasq "$_dn
+dhcp.@dnsmasq[0].server='/company.example/192.0.2.9' '203.0.113.5'"
+_agy() { # SERVER FILE - the part of AdGuardHome.yaml the agent reads, and the filter lists after it
+    printf 'dns:\n  port: 53\n  upstream_dns:\n    - %s\n    - "[/company.example/]192.0.2.9"\n  upstream_dns_file: "%s"\n  bootstrap_dns:\n    - 192.0.2.10\nfilters:\n  - enabled: true\n    url: https://lists.example.net/filter_1.txt\n' "$1" "$2" > /etc/adguardhome.yaml
+}
+_agy 203.0.113.5 ""
+resrun wres11 "AdGuardHome dnsmasq"
+_agy https://dns.example.net/dns-query/SECRETID ""
+resrun wres12 "AdGuardHome dnsmasq"
+_agy https://dns.example.net/dns-query/SECRETID /etc/upstreams.txt
+resrun wres13 "AdGuardHome dnsmasq"
+rm -f /etc/adguardhome.yaml
+mkdir -p /var/lib/unbound
+cp $DNSF/unbound-openwrt-recursion.conf /var/lib/unbound/unbound.conf
+cp $DNSF/hand-unbound-two.conf /var/lib/unbound/unbound_ext.conf
+resrun wres14 "unbound dnsmasq"
+rm -rf /var/lib/unbound /tmp/resolv.conf.d /tmp/notop /tmp/dnsf.sh
 # Process memory is the resident set, never VSZ (R258). busybox top up to
 # 1.36 prints only VSZ: a real process gets a VSZ of 999m in a shadow top,
 # and its ram_mb must be the VmRSS of /proc/PID/status. PID 999999 is gone
@@ -1415,7 +1496,7 @@ fresh
 # The swap self-checks the new copy (bk_selfcheck, which runs it with
 # --selfcheck), so that function and bk_slurp come along.
 sed -n -e '/^bk_dirname() {/,/^}/p' -e '/^bk_slurp() {/,/^}/p' -e '/^BK_SELFCHECK_TIMEOUT_S=/p' \
-    -e '/^bk_selfcheck() {/,/^}/p' -e '/^bk_self_replace() {/,/^}/p' agent_openwrt.sh > /tmp/sr.sh
+    -e '/^bk_selfcheck() {/,/^}/p' -e '/^bk_upd_room() {/,/^}/p' -e '/^bk_self_replace() {/,/^}/p' agent_openwrt.sh > /tmp/sr.sh
 UPD=/root/upd; NEWF=/dev/shm/upd-new.sh
 rm -rf "$UPD"; mkdir -p "$UPD"
 cp agent_openwrt.sh "$UPD/agent_openwrt.sh"
@@ -1451,7 +1532,7 @@ ls -A "$UPD" > $OUT/wupd2_dir.txt
 wc -l < /tmp/upd-seen.txt | tr -cd '0-9' > $OUT/wupd1_samples.txt
 rm -rf "$UPD" "$NEWF" /tmp/upd-seen.txt /tmp/upd.done /tmp/sr.sh
 
-# --- wupd3..wupd11, wprob1..7, wconf0..2: the whole self-update (W1-B) --------
+# --- wupd3..wupd15, wprob1..7, wconf0..2: the whole self-update (W1-B) --------
 # Through the real agent, on a COPY in /root/upd (its own cfg: AUTO_UPDATE=1),
 # on canned answers, with STATUS_TEST_UPDATE letting the run go on into the
 # update, and update-curl.sh as the server's file store (/srv/upd). After
@@ -1465,12 +1546,24 @@ rm -rf "$UPD" "$NEWF" /tmp/upd-seen.txt /tmp/upd.done /tmp/sr.sh
 #   wupd7   the self-check answers as another agent type
 #   wupd8   the self-check hangs: killed after 10 s with everything it
 #           started, refused and remembered like any other verdict
-#   wupd9   the sha does not match: refused and NOT remembered (a transfer
-#           can fail once), wupd9b downloads it again
+#   wupd9   the sha does not match: refused and NOT remembered on the flash
+#           (a transfer can fail once). wupd9b, a minute later, leaves the
+#           file alone and says so in its report, wupd9c an hour later
+#           downloads it again
 #   wupd10  --selfcheck by hand, without the updater's variable: refused,
 #           exit 2, nothing printed; wupd10b as the updater runs it
 #   wupd11  the next release as it will be published: taken, the old file
 #           kept as .prev, the probation started
+#   wupd12  no room on the flash (the df stub), so nothing comes down and no
+#           mark is written, wupd12b a minute later says it in its report.
+#           wupd12c: another sha is tried at once, though there is no room
+#           either. wupd12d: there is room now, but the six hours are not
+#           over. wupd12e: they are, and the version is taken
+#   wupd13  the folder takes no mark: nothing comes down, wupd13b waits
+#   wupd14  the server has no such file: wupd14b waits, wupd14c asks an hour
+#           later
+#   wupd15  a file refused for good says so in the report too, and switched
+#           off (wupd15b) the update says nothing
 #   wprob1..2  the server is out of reach (000): the runs count, nothing is
 #           refused, the new version stays - an outage is no verdict
 #   wprob3..5  the server answers 400 to every report: three refusals
@@ -1550,6 +1643,7 @@ urun() { # TAG [-]: one cron-like run of the copy; what it left is filed under T
             echo none
         fi
         cat "$PRIV/update.lastok" 2>/dev/null || echo none
+        cat "$PRIV/update.failed" 2>/dev/null || echo none
     } > "$OUT/$1_state.txt"
     for _f in update.dl update.check; do
         [ -e "$PRIV/$_f" ] && echo "$_f"
@@ -1576,9 +1670,52 @@ urun wupd8
 ps 2>/dev/null | grep -c "[s]leep 37" > $OUT/wupd8_procs.txt || true
 fresh; forget
 offer good 0000000000000000000000000000000000000000000000000000000000000000 9.9.9
+cp /tmp/fakeroot/proc/uptime /tmp/upd-uptime.save
+later() { # SECONDS on the router's own clock
+    read -r _u1 _u2 < /tmp/fakeroot/proc/uptime
+    echo "$(( ${_u1%%.*} + $1 )).00 $_u2" > /tmp/fakeroot/proc/uptime
+}
 urun wupd9
+later 60
 urun wupd9b
+later 3600
+urun wupd9c
+fresh; forget
+offer good "$(usha good)" 9.9.9
+export BK_STUB_DF_AVAIL=120
+urun wupd12
+later 60
+urun wupd12b
+offer good2 "$(usha good2)" 9.9.9
+urun wupd12c
+unset BK_STUB_DF_AVAIL
+later 21500
+urun wupd12d
+later 200
+urun wupd12e
+fresh; reset_upd
+offer good "$(usha good)" 9.9.9
+mkdir "$UPD/agent_openwrt.sh.probation"
+urun wupd13
+later 60
+urun wupd13b
+rmdir "$UPD/agent_openwrt.sh.probation"
 fresh
+offer nosuch "$(usha good)" 9.9.9
+urun wupd14
+later 60
+urun wupd14b
+later 3600
+urun wupd14c
+fresh
+offer wrongend "$(usha wrongend)" 9.9.9
+urun wupd15
+later 60
+urun wupd15a
+echo "AUTO_UPDATE=0" > "$UPD/agent_openwrt.cfg"
+urun wupd15b
+cp /tmp/upd-uptime.save /tmp/fakeroot/proc/uptime
+fresh; reset_upd
 # --selfcheck is answered before the private directory, the lock and the
 # log: nothing of the run may be left behind by either call.
 wc -c < /tmp/status-agent-openwrt.log | tr -cd '0-9' > $OUT/wupd10_log_before.txt

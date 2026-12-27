@@ -1,0 +1,10 @@
+# What `smartctl -H` says of the disks of one server, and what the agents say of
+# them. NAME:EXIT[:REASON...], a reason is a line smartctl prints under the
+# verdict of an NVMe disk (print_critical_warning in its nvmeprint.cpp).
+sda:0 nvme0n1:0 | OK
+nvme0n1:8:temperature | WARNING (Disk /dev/nvme0n1 hlásí teplotu mimo své meze)
+nvme0n1:8:temperature nvme1n1:8:temperature sda:0 | WARNING (Disk /dev/nvme0n1, /dev/nvme1n1 hlásí teplotu mimo své meze)
+nvme0n1:8:spare:temperature | WARNING (Disk /dev/nvme0n1 selhal v SMART)
+nvme0n1:8:readonly | WARNING (Disk /dev/nvme0n1 selhal v SMART)
+nvme0n1:8:temperature sda:8 | WARNING (Disk /dev/nvme0n1 hlásí teplotu mimo své meze, /dev/sda selhal v SMART)
+sda:8 sdb:8 | WARNING (Disk /dev/sda, /dev/sdb selhal v SMART)

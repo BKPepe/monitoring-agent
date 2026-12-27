@@ -1,0 +1,10 @@
+rundir: /var/run/knot-resolver
+# forward: the old one
+forward:
+  - subtree: .
+    servers:
+      - address: [ 203.0.113.99@853, '2001:db8::9' ]
+        transport: tls
+        hostname: dns.example.net
+cache:
+  storage: /var/cache/knot-resolver

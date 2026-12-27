@@ -92,6 +92,7 @@ NULL_OK = [
     ("openwrt-*", "board_name", "no /tmp/sysinfo (preinit never ran) and no device tree on x86"),
     ("openwrt-24.10", "upgradable_packages", "no package lists: opkg update never ran"),
     ("openwrt-master", "upgradable_packages", "no apk index: apk update never ran (/var/cache/apk is tmpfs)"),
+    ("openwrt-*", "update_failed", "nobody offers a newer version here"),
     ("*/*", "failed_units", "no systemd runs in a container"),
     ("*/*", "tailscale_*", "no tailscale"),
     ("*/*", "zerotier_networks", "no zerotier"),

@@ -99,7 +99,8 @@ is never fetched again: its sha256 goes on a short list next to the agent
 (the last 8, newest last), with no expiry, so a server that keeps offering a
 bad file no longer has every host download it again each day. A file with
 another sha is tried as usual, even under the same version. A sha mismatch is
-retried on the next run.
+retried on the next run, by the OpenWrt agent in an hour (see "What 0.1.18
+changes").
 
 **Probation and rollback.** The updater writes a probation marker just before
 the swap. Every run of the new version counts. Its first report the server
@@ -171,9 +172,11 @@ RESTART_SERVICES="teamspeak, nginx"
 Keep the `ALLOWED_ACTIONS` line: without it a reboot of the server is allowed
 as well. The names are those `systemctl status NAME` takes, or the names of
 init scripts on a server without systemd, ten at most. The report then says
-for each of them what state it is in: `active`, `reloading`, `inactive`,
-`failed`, `activating`, `deactivating`, `masked` or `missing`, and `null` when
-that cannot be told. The dashboard offers exactly these names.
+for each of them what state it is in: `active`, `exited`, `reloading`,
+`inactive`, `failed`, `activating`, `deactivating`, `masked` or `missing`, and
+`null` when that cannot be told. `exited` is a unit systemd holds active
+although it sees no process of it, which is how a script in `/etc/init.d` looks
+once its daemon has ended. The dashboard offers exactly these names.
 
 After a restart the agent waits five seconds and looks again. A service that
 started and fell over is reported as failed, and so is a restart that does not
@@ -183,7 +186,7 @@ see the services of the host.
 What systemd can do itself, let it do: with `Restart=on-failure` in the unit a
 crashed service is back in seconds and nobody has to notice.
 
-### What failed, and which disks are mounted read-only
+### What failed, which disks are mounted read-only, and a hot NVMe disk
 
 `agent.sh` and `agent.py` name the units systemd lists as failed, twenty at
 most, and how many there are. A unit that fails all the time and nobody minds
@@ -208,6 +211,10 @@ a mark as well.
 
 The Docker variant sees the disks mounted under `/host`. Network disks are left
 out of `agent.py`, because one whose server is gone would hold the whole report.
+
+`smartctl` prints `FAILED!` for an NVMe disk that has any warning at all, and
+under it the reasons. When the temperature is the only one, the report says that
+the disk is outside its temperature limits, not that it failed.
 
 ### Does the LTE backup carry data
 
@@ -651,6 +658,22 @@ and what it counted:
   errors".
 - **Null, never an empty list**, when there is no readable log. `[]` means the
   log was read and holds no error line.
+
+### What 0.1.18 changes (OpenWrt)
+
+- **How the DNS queries really go out.** `dns_encryption` and `dns_servers`
+  come from the file the running resolver was started with, which is that of
+  Knot Resolver 5 or 6, or of Unbound. `port_tls` in `/etc/config/resolver` is
+  the port the router itself listens on, and the card said DoT for a router
+  that sent everything in the clear. An open connection counts only when the
+  other end has port 853. A DoH proxy beside dnsmasq counts only when dnsmasq
+  asks nobody else.
+- **Why an update did not come.** `update_failed` is `{version, why, need_kb,
+  free_kb}` and `why` is `space`, `write`, `download`, `checksum` or
+  `refused`. The room is looked at before the download. Without room, or where
+  the folder takes no writes, the agent waits six hours. After a download that
+  broke or came damaged it waits one. The whole file used to come down with
+  every report. An older server takes the new key and does not use it.
 
 ### What 0.1.13 adds (OpenWrt)
 

@@ -235,7 +235,7 @@ if [ "$1" = "--register" ] || [ "$1" = "--auto-register" ]; then
     fi
 fi
 
-AGENT_VERSION="0.1.17"
+AGENT_VERSION="0.1.18"
 LOG_FILE="/tmp/status-agent-openwrt.log"
 NET_STATE_FILE="/tmp/status-agent-openwrt-net.state"
 
@@ -1539,6 +1539,65 @@ bk_upd_is_bad() { # SHA -> 0 when that sha is remembered
         _bd_n=$((_bd_n + 1))
     done 2>/dev/null < "$BK_UPD_BAD"
     return 1
+}
+# W1-B: 0 when version A is newer than version B. Both must be dotted
+# numbers (what AGENT_VERSION always is). Anything else in A is no version
+# and is never newer. A part that is missing counts as 0, so 0.2 = 0.2.0.
+bk_version_newer() { # A B
+    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    case "$2" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    # Each part is compared as a number. More than 9 digits in one part is
+    # no version this project writes, and `[` would refuse the number.
+    case ".$1.$2." in *.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*) return 1 ;; esac
+    _vn_a=$1; _vn_b=$2
+    while [ -n "$_vn_a$_vn_b" ]; do
+        _vn_x=${_vn_a%%.*}; _vn_y=${_vn_b%%.*}
+        case "$_vn_a" in *.*) _vn_a=${_vn_a#*.} ;; *) _vn_a="" ;; esac
+        case "$_vn_b" in *.*) _vn_b=${_vn_b#*.} ;; *) _vn_b="" ;; esac
+        [ "${_vn_x:-0}" -gt "${_vn_y:-0}" ] && return 0
+        [ "${_vn_x:-0}" -lt "${_vn_y:-0}" ] && return 1
+    done
+    return 1
+}
+# A try that ended without the new version, and why: "<sha> <uptime until
+# which it waits> <version> <why> <kB needed> <kB free>". The offer comes with
+# every report, so on a flash without room the whole file came down every
+# minute (566 MB a day, over the LTE backup too) and the probation mark went
+# to that full flash and back each time. No room (space) and a folder that
+# takes no writes (write) wait six hours, a download that broke or came
+# damaged (download, checksum) one hour: those are no verdict on the file. A
+# file on the list above is `refused` and waits for good. Another sha is tried
+# at once. In the tmpfs, so a reboot tries again. The next report carries it
+# (update_failed), or the app could only say that a new version waits.
+BK_UPD_FAILED="$BK_PRIVATE_DIR/update.failed"
+bk_upd_failed() { # SHA VERSION WHY [KB_NEEDED KB_FREE]
+    [ -n "$bk_mono_s" ] || return 0
+    case "$3" in
+        space|write) _uf_s=21600 ;;
+        refused) _uf_s=0 ;;
+        *) _uf_s=3600 ;;
+    esac
+    printf '%s %s %s %s %s %s\n' "$1" "$((bk_mono_s + _uf_s))" "$2" "$3" "${4:-null}" "${5:-null}" > "$BK_UPD_FAILED" 2>/dev/null
+    return 0
+}
+bk_upd_waits() { # SHA -> 0 while this file is left alone
+    [ -n "$bk_mono_s" ] && [ -f "$BK_UPD_FAILED" ] || return 1
+    read -r _uf_sha _uf_until _uf_rest 2>/dev/null < "$BK_UPD_FAILED"
+    [ "$_uf_sha" = "$1" ] || return 1
+    case "$_uf_until" in ''|*[!0-9]*|??????????*) return 1 ;; esac
+    [ "$bk_mono_s" -lt "$_uf_until" ]
+}
+# The line above as JSON for the report, null when there is none. It is over
+# when the version it names runs, however that got here.
+bk_upd_failed_json() { # -> _uf_json
+    _uf_json=null
+    [ "$AUTO_UPDATE" = 1 ] && [ -f "$BK_UPD_FAILED" ] || return 0
+    read -r _uf_sha _uf_until _uf_v _uf_why _uf_need _uf_free _uf_rest 2>/dev/null < "$BK_UPD_FAILED"
+    if ! bk_version_newer "$_uf_v" "$AGENT_VERSION"; then rm -f "$BK_UPD_FAILED" 2>/dev/null; return 0; fi
+    case "$_uf_why" in space|write|download|checksum|refused) ;; *) return 0 ;; esac
+    case "$_uf_need" in ''|*[!0-9]*) _uf_need=null ;; esac
+    case "$_uf_free" in ''|*[!0-9]*) _uf_free=null ;; esac
+    _uf_json="{\"version\":\"$_uf_v\",\"why\":\"$_uf_why\",\"need_kb\":$_uf_need,\"free_kb\":$_uf_free}"
 }
 # The probation file as _pb_v _pb_sha _pb_runs _pb_ref; 1 when it is not
 # this version's (written for another one: the swap failed after it, or the
@@ -5933,6 +5992,7 @@ if [ -f /tmp/dhcp.leases ]; then
     { dhcp_leases_count=0; while IFS= read -r _dl; do dhcp_leases_count=$((dhcp_leases_count + 1)); done; } 2>/dev/null < /tmp/dhcp.leases
 fi
 dhcp_reservations_count="null"
+dns_local=0; dns_noresolv=0; dns_told=""
 if command -v uci >/dev/null 2>&1; then
     # The lines ending in "=host", counted in the shell: `printf | grep -c`
     # was three forks. A CR in the answer would end a line for neither.
@@ -5942,7 +6002,23 @@ if command -v uci >/dev/null 2>&1; then
         dhcp_reservations_count=0
         _ud_ifs=$IFS; IFS=$BK_NL; set -f
         for _ud in $_uci_dhcp; do
-            case "$_ud" in *=host) dhcp_reservations_count=$((dhcp_reservations_count + 1)) ;; esac
+            case "$_ud" in
+                *=host) dhcp_reservations_count=$((dhcp_reservations_count + 1)) ;;
+                # For the DNS part below: whom dnsmasq is told to ask. Another
+                # port of this router is a proxy, and a server for one domain
+                # ('/lan/192.0.2.1') says nothing about the rest.
+                *.server=*)
+                    IFS=' '
+                    for _us in ${_ud#*=}; do
+                        case "$_us" in
+                            "'/"*) ;;
+                            "'127.0.0.1#"*|"'::1#"*) dns_local=1 ;;
+                            *) _us=${_us#?}; dns_told="$dns_told${dns_told:+,}${_us%%[\'@#]*}" ;;
+                        esac
+                    done
+                    IFS=$BK_NL ;;
+                *.noresolv="'1'") dns_noresolv=1 ;;
+            esac
         done
         set +f; IFS=$_ud_ifs
     fi
@@ -5958,21 +6034,116 @@ fi
 dns_engine=""
 dns_encryption=""
 dns_servers=""
-case "$wan_dns" in ''|null) ;; *) dns_servers="$wan_dns" ;; esac
 
 # Sifrovani se URCUJE Z DUKAZU, netvrdi se podle jmena resolveru:
-#  1) aktivni spojeni na port 853 (DoT) nebo 443 na znamy DoH endpoint,
-#  2) az potom konfigurace. Bez dukazu se hlasi "nelze urcit", ne DoT.
+#  1) spojeni, ktere router sam otevrel na cizi port 853 (DoT),
+#  2) az potom nastaveni, se kterym resolver bezi. Bez dukazu se nehlasi nic.
+#
+# /proc/net/tcp has "rem_address st" side by side: port 853 is 0355 and 01 is
+# ESTABLISHED. Only the remote end counts. Knot Resolver of Turris answers its
+# own network over TLS as well, so a phone at home is a connection to the
+# router's port 853 and says nothing about the way out.
 dns_active_853=0
-# Never set to 1 and never read: the DoH (443) half of the proof above was
-# not written. Kept as the marker of that gap.
-# shellcheck disable=SC2034
-dns_active_443=0
-if command -v netstat >/dev/null 2>&1; then
-    netstat -tn 2>/dev/null | grep -q ':853 .*ESTABLISHED' && dns_active_853=1
-elif command -v ss >/dev/null 2>&1; then
-    ss -tn state established 2>/dev/null | grep -q ':853' && dns_active_853=1
-fi
+grep -qs ':0355 01 ' "$BK_PROC/net/tcp" "$BK_PROC/net/tcp6" && dns_active_853=1
+
+# bk_dns_forward FILE - whom the resolver that was started with FILE asks:
+# $_df_how is tls, plain or none (it asks the authoritative servers itself),
+# $_df_srv the servers. 1 and both empty when the file does not tell.
+# It reads what the init scripts write: the Lua file of Knot Resolver 5 and of
+# version 6 without its manager, the JSON file of version 6 with it (and its
+# YAML one, written by hand) and the one of Unbound. Only a rule for every name
+# counts, not one for a single domain. A rule added with policy.add() goes
+# before the one the init script of version 5 writes. In version 6 the last
+# rule_forward_add() goes before all of them (tried with 6.5.1). A comment is
+# no rule: people keep an old forwarding in one.
+bk_dns_forward() {
+    _df_how=""; _df_srv=""
+    [ -r "$1" ] || return 1
+    case "$1" in */unbound.conf)
+        # The files it takes in, the user's own zones are in one of them. The
+        # lists of a blocker come in by a pattern and stay out: they are long
+        # and forward nothing.
+        set -f
+        for _df in $(sed -n 's/^[[:space:]]*include:[[:space:]]*"\{0,1\}\([^" ]*\).*/\1/p' "$1" 2>/dev/null); do
+            [ -r "$_df" ] && set -- "$@" "$_df"
+        done
+        set +f ;;
+    esac
+    # shellcheck disable=SC2016
+    _df=$(awk -v q="'" '
+        function add(a) {
+            sub(/[@#].*/, "", a)
+            if (a ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ || a ~ /^[0-9a-fA-F]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*$/) list = list (list == "" ? "" : ",") a
+        }
+        function zone_end() {
+            if (zone && how == "" && name ~ /^"?[.]"?$/) { how = ztls ? "tls" : "plain"; list = zlist }
+            zone = 0
+        }
+        {
+            raw = $0; line = $0
+            if (block) { if (line !~ /\]\]/) next; sub(/^.*\]\]/, "", line); block = 0 }
+            if (line ~ /--\[\[/ && line !~ /--\[\[.*\]\]/) { block = 1; sub(/--\[\[.*/, "", line) }
+            sub(/--.*/, "", line); sub(/^[ \t]*#.*/, "", line); sub(/[ \t]#.*/, "", line)
+            gsub(/[ \t]/, "", line)
+            if (line == "") next
+        }
+        # Knot Resolver 5
+        line ~ /policy[.](TLS_FORWARD|FORWARD|STUB)[(]/ {
+            rule = before line; rank = rule ~ /policy[.]add[(]/ ? 2 : 1
+            if (rule ~ /policy[.]all[(]policy[.](TLS_FORWARD|FORWARD|STUB)[(]/ && rank > best) {
+                best = rank; how = line ~ /TLS_FORWARD/ ? "tls" : "plain"; list = ""; lua = 1
+            }
+        }
+        # Knot Resolver 6 without its manager: every server says for itself
+        # whether it is asked over TLS. When only some of them are, the file
+        # does not tell how the queries leave.
+        line ~ ("policy[.]rule_forward_add[(][" q "\"][.][" q "\"]") { best = 3; list = ""; lua = 2; tls = 0 }
+        lua {
+            rest = line
+            if (lua == 2) tls += gsub(/tls=true/, "", rest)
+            while (match(rest, "[" q "\"][^" q "\"]*[" q "\"]")) { add(substr(rest, RSTART + 1, RLENGTH - 2)); rest = substr(rest, RSTART + RLENGTH) }
+            if (lua == 2) how = tls == 0 ? "plain" : tls == split(list, part, ",") ? "tls" : "mixed"
+            if (line ~ /[)]/) lua = 0
+        }
+        # Knot Resolver 6, a list of rules that begin with their subtree
+        line ~ /^"?forward"?:/ { six = 1; next }
+        six && raw ~ /^\t?[]a-zA-Z"]/ { six = 0 }
+        six {
+            rest = line; sub(/^-/, "", rest); gsub("[][{}" q "\"]", "", rest)
+            if (rest ~ /^subtree:/) { every = "," substr(rest, 9) "," ~ /,[.],/; if (every && how == "") how = "plain"; next }
+            if (!every) next
+            if (rest ~ /^transport:tls/) how = "tls"
+            sub(/^(address|servers):/, "", rest); n = split(rest, part, ",")
+            for (i = 1; i <= n; i++) add(part[i])
+        }
+        # Unbound
+        line ~ /^[a-z-]+:$/ { zone_end(); zone = line == "forward-zone:"; name = ""; ztls = 0; zlist = "" ; next }
+        zone && line ~ /^name:/ { name = substr(line, 6) }
+        zone && line ~ /^forward-(tls|ssl)-upstream:"?yes/ { ztls = 1 }
+        zone && line ~ /^forward-addr:/ { keep = list; list = zlist; add(substr(line, 14)); zlist = list; list = keep }
+        line ~ /^(tls|ssl)-upstream:"?yes/ { alltls = 1 }
+        { before = line }
+        END {
+            zone_end()
+            if (alltls) how = "tls"
+            print (how == "" ? "none" : how) " " list
+        }' "$@" 2>/dev/null) || return 1
+    case "$_df" in 'tls '*|'plain '*|'none '*) ;; *) return 1 ;; esac
+    _df_how=${_df%% *}; _df_srv=${_df#* }
+}
+
+# What the file says, in words. An open connection proves TLS only where the
+# file does not say that the resolver asks in the clear: another program may
+# have opened it.
+bk_dns_say() {
+    case "$_df_how" in
+        tls) dns_encryption="DoT dle konfigurace" ;;
+        plain) dns_encryption="Nešifrované DNS (UDP/53) - v konfiguraci není TLS upstream" ;;
+        none) dns_encryption="Nešifrované DNS (UDP/53) - ptá se přímo autoritativních serverů" ;;
+    esac
+    [ "$dns_active_853" = 1 ] && [ "$_df_how" != plain ] && dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
+    dns_servers=$_df_srv
+}
 
 # "Is NAME running?" from the top snapshot taken above, without a fork: the
 # chain below asked pidof up to eight times a run (every name but the last is
@@ -5992,52 +6163,82 @@ bk_running() {
 # naming kresd as the preferred one, or kresd running.
 if bk_running kresd || { [ -f /etc/config/resolver ] && [ "$(uci -q get resolver.common.prefered_resolver 2>/dev/null)" = "kresd" ]; }; then
     dns_engine="Knot Resolver (kresd)"
-    res_fwd=$(uci -q get resolver.common.forward_custom 2>/dev/null)
-    res_tls=$(uci -q get resolver.common.forward_upstream 2>/dev/null)
-    if [ "$dns_active_853" = "1" ]; then
-        dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
-    elif [ -n "$res_fwd" ] && [ "$res_tls" = "1" ]; then
-        dns_encryption="DoT dle konfigurace (forwarding: $res_fwd)"
-    elif grep -qi -E '853|tls_|ca_file|hostname' /etc/config/resolver 2>/dev/null; then
-        dns_encryption="DoT dle konfigurace resolveru"
+    # /etc/config/resolver does not tell with what it forwards: `port_tls
+    # '853'` there is the port the router itself listens on, and versions 5
+    # and 6 read forward_upstream the other way round. The file its init
+    # script started it with does.
+    if [ -r /var/run/knot-resolver/config.json ]; then
+        bk_dns_forward /var/run/knot-resolver/config.json
+        [ "$_df_how" = none ] && [ -r /etc/knot-resolver/config.yaml ] && bk_dns_forward /etc/knot-resolver/config.yaml
     else
-        dns_encryption="Nešifrované DNS (UDP/53) - v konfiguraci není TLS upstream"
+        bk_dns_forward /tmp/kresd.config
     fi
+    bk_dns_say
 elif bk_running AdGuardHome; then
     dns_engine="AdGuard Home"
-    agh_cfg=$(cat /etc/AdGuardHome/AdGuardHome.yaml /opt/AdGuardHome/AdGuardHome.yaml 2>/dev/null)
-    if echo "$agh_cfg" | grep -qi 'https://'; then
-        dns_encryption="DoH dle konfigurace (upstream https://)"
-    elif echo "$agh_cfg" | grep -qi 'tls://'; then
-        dns_encryption="DoT dle konfigurace (upstream tls://)"
-    elif echo "$agh_cfg" | grep -qi 'quic://'; then
-        dns_encryption="DoQ dle konfigurace (upstream quic://)"
-    elif [ "$dns_active_853" = "1" ]; then
-        dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
-    else
-        dns_encryption="Nelze určit (konfigurace AdGuard Home nepřečtena)"
-    fi
+    # Only the list of the servers it asks: the same file names the filter
+    # lists, and those are https:// everywhere. A server for one domain
+    # ("[/lan/]192.168.1.1") is left out, and another program on this router
+    # tells nothing: that one may encrypt or not. With upstream_dns_file the
+    # list is not used at all. The names stay on the router, one of them can
+    # hold the id of an account.
+    _agh=""
+    for _agh_f in /etc/adguardhome/adguardhome.yaml /etc/adguardhome.yaml /etc/AdGuardHome/AdGuardHome.yaml /opt/AdGuardHome/AdGuardHome.yaml; do
+        [ -r "$_agh_f" ] || continue
+        # shellcheck disable=SC2016
+        _agh=$(awk -v q="'" '
+            { gsub("[" q "\" \t\r]", "") }
+            /^upstream_dns_file:./ { other = 1 }
+            /^upstream_dns:/ { on = 1; next }
+            on && !/^-/ { on = 0 }
+            on {
+                sub(/^-/, "")
+                if ($0 == "" || $0 ~ /^#/ || $0 ~ /^\[\/.*\/\]/) next
+                if ($0 ~ /^([a-z0-9]+:\/\/)?(127[.]|localhost|\[?::1)/) { other = 1; next }
+                if ($0 !~ /^(https|h3|tls|quic|sdns):/) how = "plain"
+                if (how == "") { how = $0; sub(/:.*/, "", how) }
+            }
+            END { print other && how != "plain" ? "" : how }' "$_agh_f" 2>/dev/null)
+        break
+    done
+    case "$_agh" in
+        https|h3) dns_encryption="DoH dle konfigurace (upstream $_agh://)" ;;
+        tls) dns_encryption="DoT dle konfigurace (upstream tls://)" ;;
+        quic) dns_encryption="DoQ dle konfigurace (upstream quic://)" ;;
+        sdns) dns_encryption="DNSCrypt nebo DoH dle konfigurace (upstream sdns://)" ;;
+        plain) dns_encryption="Nešifrované DNS (UDP/53) - v konfiguraci je nešifrovaný upstream" ;;
+        *) dns_encryption="Nelze určit (z konfigurace AdGuard Home to neplyne)" ;;
+    esac
 elif bk_running unbound; then
     dns_engine="Unbound"
-    if grep -rqi -E 'tls-upstream:[[:space:]]*yes|forward-tls-upstream:[[:space:]]*yes' /etc/unbound/ 2>/dev/null; then
-        dns_encryption="DoT dle konfigurace (tls-upstream: yes)"
-    elif [ "$dns_active_853" = "1" ]; then
-        dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
-    else
-        dns_encryption="Nešifrované DNS (UDP/53)"
-    fi
-elif bk_running stubby; then
-    dns_engine="Stubby"
-    dns_encryption="DoT (Stubby je DoT-only resolver)"
-elif bk_running https_dns_proxy || bk_running cloudflared || bk_running dnscrypt-proxy; then
-    dns_engine="DoH proxy"
-    dns_encryption="DoH - běží DoH proxy (https_dns_proxy/cloudflared/dnscrypt)"
+    # The file it was started with: Turris, OpenWrt, and one written by hand.
+    for _df_f in /var/etc/unbound/unbound.conf /var/lib/unbound/unbound.conf /etc/unbound/unbound.conf; do
+        bk_dns_forward "$_df_f" && break
+    done
+    bk_dns_say
 elif bk_running dnsmasq; then
     # The default of 0.1.6, now an answer instead of an assumption: the
     # process really is running, and dnsmasq has no encrypted upstream at all,
     # so "plain UDP/53" is a property of the program, not a guess.
     dns_engine="Dnsmasq"
     dns_encryption="Nešifrované DNS (UDP/53)"
+    # A proxy beside it encrypts what dnsmasq hands over to it. That one runs
+    # is no proof, cloudflared is mostly a tunnel: dnsmasq has to be told to
+    # ask this router's own port and nobody else.
+    if [ "$dns_local" = 1 ] && [ "$dns_noresolv" = 1 ] && [ -z "$dns_told" ]; then
+        if bk_running https-dns-proxy; then dns_encryption="DoH dle konfigurace (https-dns-proxy)"
+        elif bk_running stubby; then dns_encryption="DoT dle konfigurace (stubby)"
+        elif bk_running dnscrypt-proxy; then dns_encryption="DNSCrypt nebo DoH dle konfigurace (dnscrypt-proxy)"
+        elif bk_running cloudflared; then dns_encryption="DoH dle konfigurace (cloudflared)"
+        else dns_encryption=""
+        fi
+    fi
+elif bk_running stubby; then
+    dns_engine="Stubby"
+    dns_encryption="DoT (Stubby je DoT-only resolver)"
+elif bk_running https-dns-proxy || bk_running dnscrypt-proxy; then
+    dns_engine="DoH proxy"
+    dns_encryption="DoH - běží DoH proxy (https-dns-proxy/dnscrypt)"
 elif [ "$dns_active_853" = "1" ]; then
     dns_encryption="DoT - ověřeno (aktivní spojení na port 853)"
 fi
@@ -6074,27 +6275,36 @@ if [ "$dns_engine" = "Dnsmasq" ] && command -v ubus >/dev/null 2>&1; then
     fi
 fi
 
-if [ -f /tmp/resolv.conf.auto ]; then
+# The servers netifd got for every line that is up: dnsmasq asks these and the
+# ones it is told to, with noresolv only the latter. The other resolvers named
+# theirs above, or nothing. The file moved to resolv.conf.d in OpenWrt 21.02,
+# and from then on this row knew only the interface wan.
+_rc_f=/tmp/resolv.conf.d/resolv.conf.auto
+[ -f "$_rc_f" ] || _rc_f=/tmp/resolv.conf.auto
+case "$dns_engine" in
+    Dnsmasq) dns_servers=$dns_told; [ "$dns_noresolv" = 1 ] && _rc_f="" ;;
+    '') ;;
+    *) _rc_f="" ;;
+esac
+if [ -n "$_rc_f" ] && [ -f "$_rc_f" ]; then
     # In the shell: awk's $2 of every line that holds "nameserver" in any
-    # case, joined with commas - what `grep -i | awk | tr | sed` gave at five
-    # forks a run. A CR, VT or FF (awk would split on it) sends the file down
-    # the old pipeline instead.
-    extra_dns=""; _rc_n=0; _rc_odd=""; _rc_l=""
+    # case, joined with commas, each once - two lines of one provider name the
+    # same servers. A CR, VT or FF (awk would split on it) sends the file down
+    # a pipeline instead.
+    extra_dns=$dns_servers; _rc_odd=""; _rc_l=""
     { while IFS= read -r _rc_l || [ -n "$_rc_l" ]; do
         case "$_rc_l" in *[Nn][Aa][Mm][Ee][Ss][Ee][Rr][Vv][Ee][Rr]*) ;; *) _rc_l=""; continue ;; esac
         case "$_rc_l" in *["$BK_WSX"]*) _rc_odd=1; break ;; esac
         bk_blank2 "$_rc_l"
-        if [ "$_rc_n" -gt 0 ]; then extra_dns="$extra_dns,$_b2"; else extra_dns=$_b2; fi
-        _rc_n=$((_rc_n + 1)); _rc_l=""
-    done; } 2>/dev/null < /tmp/resolv.conf.auto
-    [ -n "$_rc_odd" ] && extra_dns=$(grep -i "nameserver" /tmp/resolv.conf.auto | awk '{print $2}' | tr '\n' ',' | sed 's/,$//')
-    if [ -n "$extra_dns" ]; then
-        if [ -n "$dns_servers" ]; then
-            dns_servers="$dns_servers, $extra_dns"
-        else
-            dns_servers="$extra_dns"
-        fi
-    fi
+        case ",$extra_dns," in *",$_b2,"*) ;; *) extra_dns="$extra_dns${extra_dns:+,}$_b2" ;; esac
+        _rc_l=""
+    done; } 2>/dev/null < "$_rc_f"
+    [ -n "$_rc_odd" ] && extra_dns=$dns_servers${dns_servers:+,}$(grep -i "nameserver" "$_rc_f" | awk '!seen[$2]++ {print $2}' | tr '\n' ',' | sed 's/,$//')
+    dns_servers=$extra_dns
+fi
+# No such file, or nobody in it: what netifd says about the interface wan.
+if [ -n "$_rc_f" ] && [ -z "$dns_servers" ]; then
+    case "$wan_dns" in ''|null) ;; *) dns_servers="$wan_dns" ;; esac
 fi
 # G24: no "Výchozí poskytovatel (WAN)" fallback. Neither netifd nor
 # resolv.conf.auto named a server, so the agent does not know one; an empty
@@ -6446,6 +6656,7 @@ bk_js "$ow_kernel"; _js_ow_kernel=$_jr
 bk_js "$ow_model"; _js_ow_model=$_jr
 bk_js "$ow_board_name"; _js_ow_board_name=$_jr
 _bk_auto_update01=0; [ "$AUTO_UPDATE" = "1" ] && _bk_auto_update01=1
+bk_upd_failed_json
 # What the bounded calls gave up on this run (C1): kind:tag[:name] tokens,
 # [] when nothing. The server shows them as a collection issue.
 collect_errors_json="["; _ce_sep=""
@@ -6573,6 +6784,7 @@ payload=$(cat <<EOF
   "ups_status": $ups_status_json,
   "ups_battery_pct": $ups_battery_json,
   "auto_update": $_bk_auto_update01,
+  "update_failed": $_uf_json,
   "oom_kills": $oom_kills,
   "boot_time": $boot_time,
   "agent_time": $agent_time,
@@ -6675,25 +6887,6 @@ if [ "$DRY_RUN" = "1" ]; then
     [ -z "$BK_TEST_RESPONSE" ] && exit 0
 fi
 
-# W1-B: 0 when version A is newer than version B. Both must be dotted
-# numbers (what AGENT_VERSION always is); anything else in A is no version
-# and is never newer. A part that is missing counts as 0, so 0.2 = 0.2.0.
-bk_version_newer() { # A B
-    case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
-    case "$2" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
-    # Each part is compared as a number; more than 9 digits in one part is
-    # no version this project writes, and `[` would refuse the number.
-    case ".$1.$2." in *.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*) return 1 ;; esac
-    _vn_a=$1; _vn_b=$2
-    while [ -n "$_vn_a$_vn_b" ]; do
-        _vn_x=${_vn_a%%.*}; _vn_y=${_vn_b%%.*}
-        case "$_vn_a" in *.*) _vn_a=${_vn_a#*.} ;; *) _vn_a="" ;; esac
-        case "$_vn_b" in *.*) _vn_b=${_vn_b#*.} ;; *) _vn_b="" ;; esac
-        [ "${_vn_x:-0}" -gt "${_vn_y:-0}" ] && return 0
-        [ "${_vn_x:-0}" -lt "${_vn_y:-0}" ] && return 1
-    done
-    return 1
-}
 
 # W1-B: does FILE answer --selfcheck as the OpenWrt agent of VERSION? The
 # file is run - under a watchdog, since a new version that hangs must not
@@ -6758,33 +6951,31 @@ bk_selfcheck() { # FILE VERSION
 # Returns 0 when TARGET is the new version (_sr_prev: link, copy or empty),
 # else 1 with the reason in _sr_err (space: _sr_need kB were needed;
 # selfcheck: _ck_err says why) and TARGET untouched.
-bk_self_replace() { # NEW TARGET VERSION
-    _sr_new=$1; _sr_t=$2; _sr_v=$3; _sr_err=""; _sr_need=""; _sr_prev=""
-    bk_dirname "$_sr_t"
+bk_upd_room() { # TARGET FILE -> 0 when a copy of FILE fits next to TARGET
+    _sr_need=""; _sr_avail=""
     # A .new left by a swap that never finished (the run killed in it, a
     # power cut, the OOM killer) goes first: on a tight overlay it would take
-    # the room the space check below asks for, and refuse every later update
-    # as "space", for good. This run holds the lock, so no other swap is
-    # using it.
-    rm -f "$_sr_t.new" "$_sr_t.prev.tmp" 2>/dev/null
+    # the room asked for here, and refuse every later update as "space", for
+    # good. This run holds the lock, so no other swap is using it.
+    rm -f "$1.new" "$1.prev.tmp" 2>/dev/null
     # The new copy sits next to the old one until the rename, and the
     # running shell keeps the old inode until it exits: the whole new file
     # plus 64 kB must fit, or a full overlay would break every later write
     # on the router (config saves included). A df that says nothing does not
     # stop the update - the copy itself then fails cleanly or not at all.
-    _sr_size=$(wc -c < "$_sr_new" 2>/dev/null); _sr_size=${_sr_size##* }
+    _sr_size=$(wc -c < "$2" 2>/dev/null); _sr_size=${_sr_size##* }
+    bk_dirname "$1"
     _sr_df=$(df -Pk "$_dn" 2>/dev/null); _sr_df=${_sr_df##*"$BK_NL"}
     # shellcheck disable=SC2086
     set -- $_sr_df
-    _sr_avail=""
-    case "$_sr_size:${4:-x}" in
-        *[!0-9:]*|:*) ;;
-        *)
-            _sr_avail=$4
-            _sr_need=$(( _sr_size / 1024 + 65 ))
-            if [ "$4" -lt "$_sr_need" ]; then _sr_err=space; return 1; fi
-            ;;
-    esac
+    case "$_sr_size:${4:-x}" in *[!0-9:]*|:*) return 0 ;; esac
+    _sr_avail=$4
+    _sr_need=$(( _sr_size / 1024 + 65 ))
+    [ "$_sr_avail" -ge "$_sr_need" ]
+}
+bk_self_replace() { # NEW TARGET VERSION
+    _sr_new=$1; _sr_t=$2; _sr_v=$3; _sr_err=""; _sr_prev=""
+    if ! bk_upd_room "$_sr_t" "$_sr_new"; then _sr_err=space; return 1; fi
     # The data on the flash before the name points at it: otherwise a power
     # cut right after the rename can leave the name on an empty inode. dd
     # conv=fsync flushes THIS file only. A global `sync` would wait for every
@@ -6984,6 +7175,104 @@ bk_heartbeat() { # HTTP_CODE of the refused report
     fi
     [ -n "$_hbt_keys" ] && _hbt_note="$_hbt_note (podezrele klice: $_hbt_keys)"
     return 0
+}
+
+# One try of an offered version: 0 when it is in place and this run ends, 1
+# when it is not - then the log says why, and update.failed or <agent>.refused
+# keeps the next reports from trying the same file again.
+bk_upd_try() { # URL SHA VERSION
+    # What can be told without the file is told before it comes down: the room,
+    # by the size of the running version, and a folder that takes the mark.
+    # The swap looks at the room again, with the size of the new one.
+    if ! bk_upd_room "$0" "$0"; then
+        log_message "CHYBA UPDATE: Vedle $0 neni misto na novou verzi $3 (potrebuje $_sr_need kB, volnych je $_sr_avail kB). Dalsi pokus za 6 hodin."
+        bk_upd_failed "$2" "$3" space "$_sr_need" "$_sr_avail"
+        return 1
+    fi
+    # The probation is written BEFORE the swap: a run killed right after the
+    # rename must not leave a new version without one. Without it a new
+    # version that cannot report would never go back. (Were the run killed
+    # before the swap, the next one drops it: bk_upd_probation_read.)
+    if ! { printf '%s %s 0 0\n' "$3" "$2" > "$BK_UPD_PROBATION"; } 2>/dev/null || ! bk_upd_mark "$3" "$2"; then
+        rm -f "$BK_UPD_PROBATION" "$BK_UPD_MARK" 2>/dev/null
+        log_message "CHYBA UPDATE: Zkusebni lhutu nove verze nejde zapsat do $BK_PRIVATE_DIR a $BK_UPD_MARK - bez ni by se nova verze, ktera neodesila, sama nevratila. Dalsi pokus za 6 hodin."
+        bk_upd_failed "$2" "$3" write
+        return 1
+    fi
+    # Written before the download, so that a run killed in it is a failed try
+    # as well.
+    bk_upd_failed "$2" "$3" download
+    bk_upd_fetch "$1" "$2" "$3" && return 0
+    rm -f "$BK_UPD_PROBATION" "$BK_UPD_MARK" "$BK_PRIVATE_DIR/update.dl" 2>/dev/null
+    return 1
+}
+bk_upd_fetch() { # URL SHA VERSION - the download, its checks and the swap
+    bk_limit 5 60 2
+    # One fixed name in the private directory, not a new mktemp in /tmp each
+    # time: a run killed during the download or the swap (a takeover) would
+    # leave a whole agent there for good, one more per killed run. The next
+    # download starts over this one.
+    tmp_file="$BK_PRIVATE_DIR/update.dl"
+    rm -f "$tmp_file" 2>/dev/null
+    log_message "K dispozici je nova verze agenta $3 (aktualni $AGENT_VERSION), stahuji z $1..."
+
+    download_ok=0
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -m "$_lim" --connect-timeout 10 -o "$tmp_file" "$1" && download_ok=1
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -T "$_lim" -O "$tmp_file" "$1" && download_ok=1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$_lim" -t 2 -O "$tmp_file" "$1" && download_ok=1
+    fi
+    if [ "$download_ok" != "1" ]; then
+        log_message "CHYBA UPDATE: Stazeni nove verze se nezdarilo. Dalsi pokus za hodinu."
+        return 1
+    fi
+
+    actual_sha=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha=$(sha256sum "$tmp_file" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha=$(shasum -a 256 "$tmp_file" 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -z "$actual_sha" ] || [ "$actual_sha" != "$2" ]; then
+        log_message "CHYBA UPDATE: Checksum nesouhlasi (ocekavan $2, stazen $actual_sha). Dalsi pokus za hodinu."
+        bk_upd_failed "$2" "$3" checksum
+        return 1
+    fi
+    # W1-B: the last line of every agent is its end mark with its version. A
+    # transfer cut short can still parse (sh -n reads a file that stops
+    # between two functions as fine) and the sha the server sends is the sha
+    # of whatever it holds, cut short or not.
+    _upd_end=$(tail -n 1 "$tmp_file" 2>/dev/null)
+    if [ "$_upd_end" != "# bk-agent-end $3" ]; then
+        log_message "CHYBA UPDATE: Stazeny soubor nekonci radkem '# bk-agent-end $3' (neuplny, nebo jina verze). Aktualizace zrusena."
+        bk_upd_bad "$2"; bk_upd_failed "$2" "$3" refused
+        return 1
+    fi
+    if ! sh -n "$tmp_file" 2>/dev/null; then
+        log_message "CHYBA UPDATE: Stazeny soubor neprosel kontrolou syntaxe. Aktualizace zrusena."
+        bk_upd_bad "$2"; bk_upd_failed "$2" "$3" refused
+        return 1
+    fi
+    if bk_self_replace "$tmp_file" "$0" "$3"; then
+        rm -f "$tmp_file" "$BK_UPD_FAILED" 2>/dev/null
+        [ -n "$_sr_prev" ] || log_message "VAROVANI: Predchozi verzi nejde ponechat jako $0.prev (souborovy system bez pevnych odkazu a bez mista na kopii) - kdyby nova verze neodesilala, neni kam se vratit."
+        log_message "OK: Agent aktualizovan na verzi $3. Nova verze se pouzije pri pristim spusteni."
+        return 0
+    fi
+    case "$_sr_err" in
+        space)
+            log_message "CHYBA UPDATE: Vedle $0 neni misto na novou verzi $3 (potrebuje $_sr_need kB, volnych je $_sr_avail kB). Dalsi pokus za 6 hodin."
+            bk_upd_failed "$2" "$3" space "$_sr_need" "$_sr_avail" ;;
+        selfcheck)
+            log_message "CHYBA UPDATE: Nova verze neprosla vlastni kontrolou (--selfcheck: $_ck_err). Aktualizace zrusena."
+            bk_upd_bad "$2"; bk_upd_failed "$2" "$3" refused ;;
+        *)
+            log_message "CHYBA UPDATE: Nepodarilo se nahradit $0 (prava?). Dalsi pokus za 6 hodin."
+            bk_upd_failed "$2" "$3" write ;;
+    esac
+    return 1
 }
 
 if [ "$http_code" = "200" ]; then
@@ -7422,6 +7711,13 @@ if [ "$http_code" = "200" ]; then
             # exact bytes, and a republished file has another sha.
             if [ -n "$update_url" ] && [ -f "$BK_UPD_BAD" ] && bk_upd_is_bad "$update_sha"; then
                 log_debug "Verze $latest_version (sha $update_sha) uz tu neprosla, tento soubor se znovu nestahuje."
+                bk_upd_failed "$update_sha" "$latest_version" refused
+                update_url=""
+            fi
+
+            # A try that failed is not repeated with every report either.
+            if [ -n "$update_url" ] && bk_upd_waits "$update_sha"; then
+                log_debug "Aktualizace na $latest_version se naposledy nepovedla ($BK_UPD_FAILED), dalsi pokus pozdeji."
                 update_url=""
             fi
 
@@ -7432,81 +7728,8 @@ if [ "$http_code" = "200" ]; then
                 log_debug "Aktualizace odlozena: do konce minuty zbyva ${_left} s."
                 update_url=""
             fi
-            if [ -n "$update_url" ] && [ -n "$update_sha" ]; then
-                self_path="$0"
-                bk_limit 5 60 2
-                # One fixed name in the private directory, not a new mktemp in
-                # /tmp each time: a run killed during the download or the swap
-                # (a takeover) would leave a whole agent there for good, one
-                # more per killed run. The next download starts over this one.
-                tmp_file="$BK_PRIVATE_DIR/update.dl"
-                rm -f "$tmp_file" 2>/dev/null
-                log_message "K dispozici je nova verze agenta $latest_version (aktualni $AGENT_VERSION), stahuji z $update_url..."
-
-                download_ok=0
-                if command -v curl >/dev/null 2>&1; then
-                    curl -fsS -m "$_lim" --connect-timeout 10 -o "$tmp_file" "$update_url" && download_ok=1
-                elif command -v uclient-fetch >/dev/null 2>&1; then
-                    uclient-fetch -q -T "$_lim" -O "$tmp_file" "$update_url" && download_ok=1
-                elif command -v wget >/dev/null 2>&1; then
-                    wget -q -T "$_lim" -t 2 -O "$tmp_file" "$update_url" && download_ok=1
-                fi
-
-                if [ "$download_ok" = "1" ]; then
-                    actual_sha=""
-                    if command -v sha256sum >/dev/null 2>&1; then
-                        actual_sha=$(sha256sum "$tmp_file" | awk '{print $1}')
-                    elif command -v shasum >/dev/null 2>&1; then
-                        actual_sha=$(shasum -a 256 "$tmp_file" 2>/dev/null | awk '{print $1}')
-                    fi
-
-                    if [ -n "$actual_sha" ] && [ "$actual_sha" = "$update_sha" ]; then
-                        # W1-B: the last line of every agent is its end mark
-                        # with its version. A transfer cut short can still
-                        # parse (sh -n reads a file that stops between two
-                        # functions as fine) and the sha the server sends is
-                        # the sha of whatever it holds, cut short or not.
-                        _upd_end=$(tail -n 1 "$tmp_file" 2>/dev/null)
-                        if [ "$_upd_end" != "# bk-agent-end $latest_version" ]; then
-                            log_message "CHYBA UPDATE: Stazeny soubor nekonci radkem '# bk-agent-end $latest_version' (neuplny, nebo jina verze). Aktualizace zrusena."
-                            bk_upd_bad "$update_sha"
-                        elif ! sh -n "$tmp_file" 2>/dev/null; then
-                            log_message "CHYBA UPDATE: Stazeny soubor neprosel kontrolou syntaxe. Aktualizace zrusena."
-                            bk_upd_bad "$update_sha"
-                        elif ! { printf '%s %s 0 0\n' "$latest_version" "$update_sha" > "$BK_UPD_PROBATION"; } 2>/dev/null \
-                            || ! bk_upd_mark "$latest_version" "$update_sha"; then
-                            # The probation is written BEFORE the swap: a run
-                            # killed right after the rename must not leave a
-                            # new version without one. Without it a new
-                            # version that cannot report would never go back.
-                            rm -f "$BK_UPD_PROBATION" "$BK_UPD_MARK" 2>/dev/null
-                            log_message "CHYBA UPDATE: Zkusebni lhutu nove verze nejde zapsat do $BK_PRIVATE_DIR a $BK_UPD_MARK - bez ni by se nova verze, ktera neodesila, sama nevratila. Aktualizace zrusena."
-                        elif bk_self_replace "$tmp_file" "$self_path" "$latest_version"; then
-                            rm -f "$tmp_file" 2>/dev/null
-                            [ -n "$_sr_prev" ] || log_message "VAROVANI: Predchozi verzi nejde ponechat jako $self_path.prev (souborovy system bez pevnych odkazu a bez mista na kopii) - kdyby nova verze neodesilala, neni kam se vratit."
-                            log_message "OK: Agent aktualizovan na verzi $latest_version. Nova verze se pouzije pri pristim spusteni."
-                            exit 0
-                        else
-                            # No swap: the probation names a version that does
-                            # not run. (Were the run killed before this rm,
-                            # the next one drops it: bk_upd_probation_read.)
-                            rm -f "$BK_UPD_PROBATION" "$BK_UPD_MARK" 2>/dev/null
-                            if [ "$_sr_err" = space ]; then
-                                log_message "CHYBA UPDATE: Vedle $self_path neni misto na novou verzi ($_sr_need kB). Aktualizace zrusena."
-                            elif [ "$_sr_err" = selfcheck ]; then
-                                log_message "CHYBA UPDATE: Nova verze neprosla vlastni kontrolou (--selfcheck: $_ck_err). Aktualizace zrusena."
-                                bk_upd_bad "$update_sha"
-                            else
-                                log_message "CHYBA UPDATE: Nepodarilo se nahradit $self_path (prava?). Aktualizace zrusena."
-                            fi
-                        fi
-                    else
-                        log_message "CHYBA UPDATE: Checksum nesouhlasi (oceavan $update_sha, stazen $actual_sha). Aktualizace zrusena."
-                    fi
-                else
-                    log_message "CHYBA UPDATE: Stazeni nove verze se nezdarilo."
-                fi
-                rm -f "$tmp_file" 2>/dev/null || true
+            if [ -n "$update_url" ] && [ -n "$update_sha" ] && bk_upd_try "$update_url" "$update_sha" "$latest_version"; then
+                exit 0
             fi
         fi
     fi
@@ -7534,4 +7757,4 @@ fi
 # download cut short, or a file of another version, stops there. It stays
 # the last line and changes together with AGENT_VERSION (the e2e harness
 # checks both).
-# bk-agent-end 0.1.17
+# bk-agent-end 0.1.18

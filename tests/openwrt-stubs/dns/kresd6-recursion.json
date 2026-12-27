@@ -1,0 +1,44 @@
+{
+	"network": {
+		"listen": [
+			{
+				"interface": "0.0.0.0@53",
+				"kind": "dns"
+			},
+			{
+				"interface": "0.0.0.0@853",
+				"kind": "dot"
+			},
+			{
+				"interface": "::@53",
+				"kind": "dns"
+			},
+			{
+				"interface": "::@853",
+				"kind": "dot"
+			}
+		],
+		"do-ipv4": true,
+		"do-ipv6": true,
+		"edns-buffer-size": {
+			"upstream": "1232B",
+			"downstream": "1232B"
+		}
+	},
+	"dnssec": {
+		"trust-anchors-files": [
+			{
+				"file": "/etc/root.keys",
+				"read-only": true
+			}
+		]
+	},
+	"local-data": {
+		"nodata": true
+	},
+	"cache": {
+		"prefetch": {
+			"expiring": true
+		}
+	}
+}

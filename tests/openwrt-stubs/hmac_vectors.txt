@@ -8,3 +8,4 @@ a	m
 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	x
 abc"SECRETKEY123	action=restart_wan|ts=4|nonce=aa
 klíč-ž	zpráva
+yy%sy	action=reboot_router|ts=5|nonce=bb
